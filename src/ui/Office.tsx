@@ -11,6 +11,7 @@ import { H, W } from '../engine/layout.ts';
 import { sfx } from '../audio/sfx.ts';
 import { useOffice, type AskView } from '../state/store.ts';
 import { pastilleOf } from './pastille.ts';
+import { RefreshButton } from './Refresh.tsx';
 
 const ICON: Record<ActKind, string> = {
   search: '🔎', web: '🌐', read: '📖', write: '✍️', edit: '✏️', bash: '💻', plan: '📋', skill: '🎓', mcp: '🔌', other: '⚙️',
@@ -204,7 +205,7 @@ function subscribeRoster(cb: () => void) {
 }
 
 interface View {
-  mode: 'ask' | 'full' | 'icon' | 'tag' | 'none';
+  mode: 'ask' | 'pause' | 'full' | 'icon' | 'tag' | 'none';
   name: string;
   color: string;
   text?: string;
@@ -267,7 +268,7 @@ function Bubbles() {
     const ask = askOf(id);
     if (ask) return { ...base, mode: 'ask', ask };
     if (isChef && pause) {
-      return { ...base, mode: 'full', text: `Pause café : reprise vers ${new Date(pause.resumeAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`, icon: '☕' };
+      return { ...base, mode: filming ? 'full' : 'pause', text: `Pause café : reprise vers ${new Date(pause.resumeAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`, icon: '☕' };
     }
     if (isChef) {
       const working = order.filter((k) => agents[k]?.status === 'working' || agents[k]?.status === 'reporting').length;
@@ -327,6 +328,13 @@ function Bubble({ id, v, pill }: { id: string; v: View; pill: ReturnType<typeof 
         </button>
       )}
       {v.mode === 'ask' && v.ask ? <AskBubble ask={v.ask} name={v.name} />
+        : v.mode === 'pause' ? (
+          <div className="bubble pause">
+            <span className="bubble-name">{v.name}</span>
+            <span className="bubble-text">{v.icon && <i>{v.icon}</i>}{v.text}</span>
+            <span className="ask-actions"><RefreshButton label="Reprendre maintenant" className="yes" /></span>
+          </div>
+        )
         : v.mode === 'full' ? (
           <div className="bubble">
             <span className="bubble-name">{v.name}</span>

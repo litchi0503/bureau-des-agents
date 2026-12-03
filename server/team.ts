@@ -16,7 +16,8 @@ Ton rapport (ta réponse finale) : en français, court (15 lignes au plus), stru
 Si le bureau refuse une commande, lis la raison et l'alternative données : ne tâtonne pas avec des variantes.
 Si tu crées un fichier, donne-lui un nom clair et cite-le par son nom (rapport.md), jamais par son chemin complet. Ne supprime jamais rien.
 Tu ne fais jamais de commit, de push ni de merge : c'est Max qui s'en occupe.
-N'invente aucun chiffre : ce qui n'est pas sourcé est présenté comme une estimation.`.trim();
+N'invente aucun chiffre : ce qui n'est pas sourcé est présenté comme une estimation.
+Captures d'écran (elles coûtent cher) : ne refais que les captures des écrans modifiés par la demande. Ne lis (Read) une image que si ta tâche l'exige, et jamais plus de 10 images par tâche. Pour comparer beaucoup d'images, fais-le par script (différence de pixels) et ne garde que le résultat en texte.`.trim();
 
 interface Member { pole: Exclude<Pole, 'chef'>; description: string; prompt: string }
 
@@ -111,6 +112,7 @@ Puis arrête-toi et attends la réponse (par exemple « 1A 2B », « OK » pour 
 - Reste dans le dossier de travail. Ne supprime rien sans l'accord de ton patron.
 - Cite les fichiers par leur nom (rapport.md), jamais par leur chemin complet : ton écran est filmé.
 - N'invente jamais de chiffres : ce qui n'est pas sourcé est présenté comme une estimation.
+- Captures d'écran (elles coûtent cher) : ne fais refaire que les captures des écrans modifiés par la demande. Un agent ne lit (Read) une image que si sa tâche l'exige, jamais plus de 10 images par agent et par tâche ; rappelle-le dans tes briefs. Les comparaisons de masse se font par script (différence de pixels) : seul le résultat en texte entre dans le contexte. Toi non plus, ne lis pas d'image sans nécessité.
 - Jamais de signature d'IA (Co-Authored-By, « Generated with »…) dans un commit, une PR, le code ou les docs.`;
 
 /** Les consignes d'une demande dans un dossier de projet (Git, carnet, déroulé). */

@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { detectCommands, dirtyTree, ensureCommitHook, git, newProject, prepareBranch, ProjectLocks, signaturesBeforePush, slug } from '../server/projects.ts';
+import { branchFromRequest, detectCommands, dirtyTree, dropEmptyBranch, ensureCommitHook, git, newProject, prepareBranch, ProjectLocks, signaturesBeforePush, slug } from '../server/projects.ts';
 import { addRow, EMPTY_BACKLOG, nextId, parseBacklog, questionCount, setRow } from '../server/backlog.ts';
 
 test('verrou : une seule demande à la fois par projet', () => {
@@ -94,4 +94,36 @@ test('carnet : lecture, ajout, numéro, état, questions', () => {
   assert.equal(parseBacklog('# Notes\n- une idée\n'), null);
   assert.equal(questionCount('Chef, j’ai 3 questions : 1) …'), 3);
   assert.equal(questionCount("Chef, j'ai deux questions"), 2);
+});
+
+test('Nom de branche donné dans la demande (sinon : nom automatique)', () => {
+  const f = ['main', 'prod'];
+  assert.equal(branchFromRequest('Ajoute un export CSV sur la branche bureau/export-csv.', f, 'dev'), 'bureau/export-csv');
+  assert.equal(branchFromRequest('Travaille sur la branche « fix-42 » stp', f, 'dev'), 'fix-42');
+  assert.equal(branchFromRequest('branche `feature/login`', f, 'dev'), 'feature/login');
+  assert.equal(branchFromRequest('Corrige le bug, sur la branche de travail habituelle', f, 'dev'), null);
+  assert.equal(branchFromRequest('Pousse directement sur la branche main', f, 'dev'), null, 'interdite');
+  assert.equal(branchFromRequest('sur la branche « dev »', f, 'dev'), null, 'la base');
+  assert.equal(branchFromRequest('branche « a..b »', f, 'dev'), null, 'nom invalide');
+  assert.equal(branchFromRequest('Ajoute un export CSV', f, 'dev'), null);
+});
+
+test('Branche créée par le bureau, sans commit : supprimée en local ; avec un commit : gardée', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bureau-test-br-'));
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' }).toString().trim();
+  try {
+    g('init', '-q', '-b', 'main'); g('config', 'user.name', 'T'); g('config', 'user.email', 't@example.invalid');
+    writeFileSync(path.join(dir, 'a.txt'), 'a'); g('add', '.'); g('commit', '-q', '-m', 'a');
+    g('switch', '-q', '-c', 'bureau/d-001-vide');
+    assert.equal(await dropEmptyBranch(dir, 'main', 'bureau/d-001-vide'), 'deleted');
+    assert.equal(g('branch', '--show-current'), 'main');
+    assert.equal(g('branch', '--list', 'bureau/d-001-vide'), '');
+    g('switch', '-q', '-c', 'bureau/d-002-pleine');
+    writeFileSync(path.join(dir, 'b.txt'), 'b'); g('add', '.'); g('commit', '-q', '-m', 'b');
+    assert.equal(await dropEmptyBranch(dir, 'main', 'bureau/d-002-pleine'), 'commits');
+    g('switch', '-q', '-c', 'bureau/d-003-sale', 'main');
+    writeFileSync(path.join(dir, 'a.txt'), 'modifié');
+    assert.equal(await dropEmptyBranch(dir, 'main', 'bureau/d-003-sale'), 'dirty');
+    assert.equal(await dropEmptyBranch(dir, 'main', 'inconnue'), 'missing');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

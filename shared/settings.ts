@@ -39,7 +39,7 @@ const P = (model: ModelId, effort: Effort, places: number, fallback: ModelId | '
 
 export const PRESET_TEAMS: Record<PresetId, Record<Pole, PoleSettings>> = {
   equilibre: {
-    chef: P('fable', 'high', 1, 'opus'),
+    chef: P('opus', 'high', 1, 'sonnet'),
     recherche: P('sonnet', 'medium', 2, 'haiku'),
     design: P('opus', 'high', 1, 'sonnet'),
     code: P('fable', 'xhigh', 1, 'opus'),
@@ -63,6 +63,12 @@ export const PRESET_TEAMS: Record<PresetId, Record<Pole, PoleSettings>> = {
     redaction: P('fable', 'xhigh', 1, 'opus'),
   },
 };
+
+/** L'ancien Équilibré (Max en Fable) : une équipe restée telle quelle passe au nouveau (Max en Opus). */
+export function migrateTeam(team: Record<Pole, PoleSettings>): Record<Pole, PoleSettings> {
+  const old = { ...cloneTeam(PRESET_TEAMS.equilibre), chef: P('fable', 'high', 1, 'opus') };
+  return JSON.stringify(team) === JSON.stringify(old) ? cloneTeam(PRESET_TEAMS.equilibre) : team;
+}
 
 /** Le préréglage qui correspond exactement à cette équipe, ou null (« Personnalisé »). */
 export function presetOf(team: Record<Pole, PoleSettings>): PresetId | null {

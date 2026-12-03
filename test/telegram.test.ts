@@ -19,6 +19,9 @@ test('lecture des réponses : 1A 2B, OK, KO 3 : …, commandes', () => {
   assert.deepEqual(parseReply('/demande erp ajoute un export'), { kind: 'command', name: 'demande', arg: 'erp ajoute un export' });
   assert.deepEqual(parseReply('/status@MonBot'), { kind: 'command', name: 'status', arg: '' });
   assert.equal(parseReply('Okay pour moi').kind, 'text');
+  assert.deepEqual(parseReply('/actualiser'), { kind: 'command', name: 'actualiser', arg: '' });
+  assert.deepEqual(parseReply('Résumé'), { kind: 'resume', choice: 'summary' });
+  assert.deepEqual(parseReply('reprendre quand même'), { kind: 'resume', choice: 'force' });
   assert.match(replyForMax(parseReply('1A 2B'))!, /1\) A, 2\) B/);
 });
 
@@ -67,7 +70,7 @@ test('relier le bot, ne répondre qu’à mon chat, transmettre les réponses à
   const bot = new Telegram({
     onMessage: (t) => { toMax.push(t); return 'Transmis à Max'; },
     onDemande: async (p, t) => `demande ${p} : ${t}`,
-    onStatus: () => 'statut', onStop: () => 'arrêt',
+    onStatus: () => 'statut', onStop: () => 'arrêt', onRefresh: async () => 'Toujours au plafond, reprise vers 18:00',
     onStatusChange: (s) => { status = s; }, log: (m) => logs.push(m),
   }, file, tg.url);
   try {
@@ -90,7 +93,8 @@ test('relier le bot, ne répondre qu’à mon chat, transmettre les réponses à
     tg.push(4242, '1A 2B');
     tg.push(4242, 'KO 3 : pas comme ça');
     tg.push(4242, '/demande erp ajoute un export');
-    await until(() => toMax.length === 2 && tg.sent.some((s) => s.text.startsWith('demande')));
+    tg.push(4242, '/actualiser');
+    await until(() => toMax.length === 2 && tg.sent.some((s) => s.text.startsWith('demande')) && tg.sent.some((s) => s.text.startsWith('Toujours au plafond')));
     assert.match(toMax[0], /1\) A, 2\) B/);
     assert.match(toMax[1], /question 3 : pas comme ça/);
     assert.ok(logs.some((l) => /autre chat/.test(l)) && !logs.some((l) => l.includes('secret')));
@@ -104,7 +108,7 @@ test('relier le bot, ne répondre qu’à mon chat, transmettre les réponses à
 test('bot déjà lu ailleurs (409) : message clair et arrêt propre', async () => {
   const tg = await fake({ conflict: true });
   const dir = mkdtempSync(path.join(os.tmpdir(), 'bureau-test-tg-'));
-  const bot = new Telegram({ onMessage: () => '', onDemande: async () => '', onStatus: () => '', onStop: () => '', onStatusChange: () => {}, log: () => {} }, path.join(dir, 't.json'), tg.url);
+  const bot = new Telegram({ onMessage: () => '', onDemande: async () => '', onStatus: () => '', onStop: () => '', onRefresh: async () => '', onStatusChange: () => {}, log: () => {} }, path.join(dir, 't.json'), tg.url);
   try {
     await bot.setToken(TOKEN);
     await until(() => !!bot.status().error);

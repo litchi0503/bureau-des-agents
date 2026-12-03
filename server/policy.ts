@@ -322,10 +322,85 @@ export function checkReviewWrite(file: string): string | null {
   return /^(revue|relecture)[\w.-]*\.md$/i.test(path.basename(file)) ? null : 'Le pôle Relecture ne modifie pas les fichiers : il écrit seulement son fichier de revue (revue.md).';
 }
 
-/** En lecture seule, aucun fichier du dépôt n'est modifié (les rendus vont dans le dossier de la demande). */
-export function checkReadOnlyWrite(file: string, repo: string): string | null {
+const within = (abs: string, dir: string) => abs === dir || abs.startsWith(dir + path.sep);
+
+/** En lecture seule, aucun fichier du dépôt n'est modifié (les rendus vont dans le dossier de la demande, « writable »). */
+export function checkReadOnlyWrite(file: string, repo: string, writable: string[] = []): string | null {
   const abs = path.resolve(repo, file);
-  return abs === repo || abs.startsWith(repo + path.sep) ? 'Accès en lecture seule : on ne modifie pas le dépôt. Range ce fichier dans le dossier de la demande.' : null;
+  if (writable.some((d) => within(abs, d))) return null;
+  return within(abs, repo) ? 'Accès en lecture seule : on ne modifie pas le dépôt. Range ce fichier dans le dossier de la demande.' : null;
+}
+
+export interface ReadOnlyContext {
+  /** le dossier du projet (personne n'y écrit) */
+  repo: string;
+  /** le dossier où la commande est lancée */
+  cwd: string;
+  /** les seuls dossiers où l'on écrit (le dossier de la demande) */
+  writable: string[];
+  home: string;
+}
+
+/** des commandes qui écrivent dans les fichiers qu'on leur donne */
+const WRITES_ALL = new Set(['rm', 'rmdir', 'mkdir', 'touch', 'tee', 'truncate', 'unlink', 'shred', 'mv', 'chmod', 'chown', 'chgrp', 'patch', 'mkfifo']);
+/** des commandes qui écrivent seulement dans leur destination (le dernier argument, ou -t dossier) */
+const WRITES_DEST = new Set(['cp', 'ln', 'install', 'rsync']);
+const PKG_WRITE = new Set(['install', 'i', 'in', 'add', 'ci', 'update', 'up', 'upgrade', 'remove', 'rm', 'uninstall', 'un', 'link', 'dedupe', 'prune', 'init', 'version', 'pkg']);
+
+/**
+ * « Lecture seule » : une commande de shell qui écrirait dans le dossier du projet (redirection, git add/commit…,
+ * cp/mv/rm…, sed -i, installation de paquets) est refusée. Seul le dossier de la demande reste en écriture.
+ */
+export function checkReadOnlyBash(cmd: string, ctx: ReadOnlyContext): string | null {
+  const inRepo = (p: string) => {
+    if (['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty'].includes(p)) return false;
+    // un chemin calculé ($VAR, `…`) : on ne peut pas savoir, on reste prudent si on est dans le projet
+    if (/[$`]/.test(p)) return within(ctx.cwd, ctx.repo);
+    const abs = path.resolve(ctx.cwd, p.replace(/^~(?=\/|$)/, ctx.home));
+    if (ctx.writable.some((d) => within(abs, d))) return false;
+    return within(abs, ctx.repo);
+  };
+  const no = (what: string) => `Accès en lecture seule : ${what} est refusé dans le dossier du projet. Range tes fichiers dans le dossier de la demande.`;
+  for (const f of redirectTargets(cmd)) if (inRepo(f)) return no(`l’écriture dans un fichier (> ${f})`);
+  for (const words of commands(cmd)) {
+    let w = words;
+    while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0])) w = w.slice(1);
+    if (!w.length) continue;
+    const g = gitArgs(w);
+    if (g) {
+      if (g.length && !readOnly(w)) return no(`git ${g[0]}`);
+      continue;
+    }
+    const name = path.basename(w[0]);
+    const a = w.slice(1);
+    const plain = a.filter((x) => !x.startsWith('-'));
+    if (WRITES_ALL.has(name)) {
+      if (plain.some(inRepo)) return no(`« ${name} »`);
+      continue;
+    }
+    if (WRITES_DEST.has(name)) {
+      const t = a.findIndex((x) => x === '-t' || x === '--target-directory');
+      const dest = t >= 0 ? a[t + 1] : a.find((x) => x.startsWith('--target-directory='))?.split('=')[1] ?? plain[plain.length - 1];
+      if (dest && inRepo(dest)) return no(`« ${name} » vers le projet`);
+      continue;
+    }
+    if (name === 'sed' || name === 'perl') {
+      if (a.some((x) => x.startsWith('--in-place') || /^-[A-Za-z]*i/.test(x))) {
+        const files = a.includes('-e') || a.some((x) => x.startsWith('--expression')) ? plain : plain.slice(1);
+        if (!files.length || files.some(inRepo)) return no(`« ${name} -i »`);
+      }
+      continue;
+    }
+    if (name === 'dd') {
+      const of = a.find((x) => x.startsWith('of='));
+      if (of && inRepo(of.slice(3))) return no('« dd »');
+      continue;
+    }
+    if (['npm', 'pnpm', 'yarn', 'bun', 'pip', 'pip3', 'composer', 'cargo', 'go'].includes(name)) {
+      if (PKG_WRITE.has(plain[0] ?? '') && within(ctx.cwd, ctx.repo) && !ctx.writable.some((d) => within(ctx.cwd, d))) return no(`« ${name} ${plain[0]} »`);
+    }
+  }
+  return null;
 }
 
 // ── Les commandes de shell : lecture seule (permise sans question), à demander, ou refusée ──

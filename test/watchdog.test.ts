@@ -1,7 +1,7 @@
 // La détection des agents bloqués et plantés.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { blockedFor, crashReason, resultError } from '../server/watchdog.ts';
+import { blockedFor, chefLastActivity, crashReason, resultError } from '../server/watchdog.ts';
 import { linesOf } from '../server/history.ts';
 
 const MIN = 60_000;
@@ -37,4 +37,16 @@ test('Historique : une ligne par fait, avec le modèle', () => {
   assert.equal(sw[0].line.type, 'modèle');
   assert.match(sw[0].line.detail, /Fable 5.2 → Opus 5.5/);
   assert.equal(linesOf({ k: 'hire', id: 'a2', role: 'code', type: 'developpeur', name: 'Ada', task: 'Ajoute la fonction', prompt: '…' }, 7, () => undefined).length, 2);
+});
+
+test('Max n’est pas « bloqué » tant que son équipe a de l’activité', () => {
+  const t0 = 1_000_000;
+  // Max s'est tu après avoir lancé un agent ; l'agent travaille (ou vient de rendre son rapport) depuis
+  const seen = new Map([['chef', t0], ['a1', t0 + 25 * MIN]]);
+  const last = chefLastActivity(seen, t0);
+  assert.equal(last, t0 + 25 * MIN);
+  assert.equal(blockedFor(t0 + 30 * MIN, last, 10, false), 0);
+  // plus personne ne bouge depuis le délai : là, Max est bloqué
+  assert.equal(blockedFor(t0 + 36 * MIN, last, 10, false), 11);
+  assert.equal(chefLastActivity(new Map(), t0), t0);
 });

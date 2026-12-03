@@ -35,6 +35,8 @@ export function pastilleOf(who: string, s: S, now: number): { state: AgentState;
   if (a?.status === 'done' || a?.status === 'reporting') return pick('done');
   if (a?.status === 'failed' || t?.state === 'crashed') return pick('crashed');
   if (t?.state === 'interrupted') return pick('interrupted');
+  // Max n'est jamais « bloqué » tant qu'un de ses agents travaille : il attend son équipe
+  if (who === 'chef' && t?.state === 'blocked' && s.order.some((k) => s.agents[k]?.status === 'working')) return pick('working', 'Attend l’équipe');
   if (t?.state === 'blocked') return pick('blocked', `Bloqué · ${Math.max(1, Math.round((now - (t.lastAt || t.stateAt)) / 60_000))} min`);
   if (t?.state === 'queued') return pick('queued');
   if (t?.state === 'pause') return pick('pause');

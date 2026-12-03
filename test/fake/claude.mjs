@@ -5,6 +5,8 @@
 //   - à chaque message, il répond « Reçu : … » et rappelle le premier message de la séance ;
 //   - « QUESTION » dans le message : il finit par une question (« Chef, j'ai 1 question… ») ;
 //   - « SILENCE » : il ne répond pas (une demande qui travaille encore).
+//   - FAKE_QUOTA=0.42 : la petite requête de mesure renvoie un rate_limit_event (5 h à 42 %) ;
+//   - FAKE_CONTEXT=200000 : la taille de contexte annoncée dans l'usage de ses réponses.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -19,7 +21,15 @@ const dir = path.join(process.env.CLAUDE_CONFIG_DIR ?? '/nonexistent', 'projects
 // la petite requête du bureau qui mesure l'énergie : une réponse, et c'est fini
 if (opt('--input-format') !== 'stream-json') {
   process.stdin.resume();
-  process.stdin.on('end', () => { out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 }); process.exit(0); });
+  process.stdin.on('end', () => {
+    const q = process.env.FAKE_QUOTA;
+    if (q) {
+      const resetsAt = Math.floor(Date.now() / 1000) + 3 * 3600;
+      out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: Number(q), resetsAt }, seven_day: { utilization: 0.1, resetsAt: resetsAt + 86400 } } } });
+    }
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 });
+    process.exit(0);
+  });
 } else {
   const resume = opt('--resume');
   if (resume && !existsSync(path.join(dir, `${resume}.jsonl`))) {
@@ -40,7 +50,8 @@ if (opt('--input-format') !== 'stream-json') {
     appendFileSync(file, JSON.stringify({ text }) + '\n');
     if (text.includes('SILENCE')) return; // il « travaille » sans fin (pour couper le bureau en pleine demande)
     const reply = `Reçu : ${text.slice(-60)}. Je me souviens de ta première demande : « ${past[0].slice(0, 80)} ».${text.includes('QUESTION') ? ' Chef, j’ai 1 question : 1) A) oui B) non (je te conseille A) ?' : ''}`;
-    out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
+    const usage = process.env.FAKE_CONTEXT ? { input_tokens: Number(process.env.FAKE_CONTEXT), output_tokens: 10 } : undefined;
+    out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: reply }], ...(usage ? { usage } : {}) } });
     out({ type: 'result', subtype: 'success', is_error: false, result: reply, duration_ms: 5 });
   });
   process.stdin.on('end', () => process.exit(0));

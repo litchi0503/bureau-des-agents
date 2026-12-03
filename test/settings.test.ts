@@ -1,13 +1,13 @@
 // Les préréglages de l'équipe et le repli quand un modèle n'a plus de quota.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cloneTeam, defaultSettings, mergeSettings, PRESET_TEAMS, presetOf } from '../shared/settings.ts';
+import { cloneTeam, defaultSettings, mergeSettings, migrateTeam, PRESET_TEAMS, presetOf } from '../shared/settings.ts';
 import { agentsJson, chefPrompt, poleModel } from '../server/team.ts';
 
 test('Équilibré par défaut, et les valeurs demandées', () => {
   const s = defaultSettings();
   assert.equal(presetOf(s.team), 'equilibre');
-  assert.deepEqual(s.team.chef, { model: 'fable', effort: 'high', places: 1, fallback: 'opus' });
+  assert.deepEqual(s.team.chef, { model: 'opus', effort: 'high', places: 1, fallback: 'sonnet' });
   assert.deepEqual(s.team.recherche, { model: 'sonnet', effort: 'medium', places: 2, fallback: 'haiku' });
   assert.deepEqual(s.team.code, { model: 'fable', effort: 'xhigh', places: 1, fallback: 'opus' });
   assert.equal(s.guard.max5h, 80);
@@ -37,7 +37,7 @@ test('Une ligne modifiée = Personnalisé', () => {
 test('Réglages venus du navigateur : rien hors des bornes', () => {
   const s = mergeSettings(defaultSettings(), { team: { chef: { places: 3, model: 'gpt' }, code: { places: 9, effort: 'max' } }, guard: { max5h: 83, maxWeek: 95 }, follow: { blockedMin: 7 } });
   assert.equal(s.team.chef.places, 1);
-  assert.equal(s.team.chef.model, 'fable');
+  assert.equal(s.team.chef.model, 'opus');
   assert.equal(s.team.code.places, 1);
   assert.equal(s.team.code.effort, 'max');
   assert.equal(s.guard.max5h, 80);
@@ -67,4 +67,20 @@ test('Consignes de Max : le fixe d’abord, identique d’une demande à l’aut
   assert.ok(b.startsWith(fixed));
   assert.match(a, /relu par le pôle Relecture/);
   assert.match(b, /Recherche \(chercheur\) : 3 places/);
+});
+
+test('L’ancien Équilibré (Max en Fable) passe au nouveau (Max en Opus) ; une équipe personnalisée ne bouge pas', () => {
+  const old = { ...cloneTeam(PRESET_TEAMS.equilibre), chef: { model: 'fable' as const, effort: 'high' as const, places: 1, fallback: 'opus' as const } };
+  assert.deepEqual(migrateTeam(old), PRESET_TEAMS.equilibre);
+  const custom = { ...old, recherche: { ...old.recherche, places: 3 } };
+  assert.equal(migrateTeam(custom), custom);
+  // Fable reste au pôle Code dans Équilibré, et n'est plus chez Max
+  assert.equal(PRESET_TEAMS.equilibre.code.model, 'fable');
+  assert.notEqual(PRESET_TEAMS.equilibre.chef.model, 'fable');
+});
+
+test('La règle des captures d’écran est dans les consignes de Max et de tous les pôles', () => {
+  const s = defaultSettings();
+  assert.match(chefPrompt('', s), /jamais plus de 10 images par agent et par tâche/);
+  for (const a of Object.values(JSON.parse(agentsJson(s)) as Record<string, { prompt: string }>)) assert.match(a.prompt, /jamais plus de 10 images par tâche/);
 });

@@ -178,6 +178,34 @@ export function ResumeFailed() {
   );
 }
 
+/**
+ * Reprendre cette séance renverrait beaucoup de jetons (longue séance, cache expiré) : deux choix, le résumé par défaut.
+ */
+export function ResumeWarn() {
+  const w = useOffice((s) => s.resumeWarn);
+  const send = useOffice((s) => s.send);
+  if (!w) return null;
+  const close = () => useOffice.setState({ resumeWarn: null });
+  const choose = (choice: 'summary' | 'force') => { sfx('click'); send({ t: 'resume_choice', missionId: w.missionId, choice }); close(); };
+  const n = (Math.round(w.tokens / 1000) * 1000).toLocaleString('fr-FR');
+  return (
+    <div className="modal-back" onClick={close}>
+      <div className="modal small-modal" role="alertdialog" aria-labelledby="rw-title" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head"><b id="rw-title">Reprendre « {w.title} » ?</b><button className="close" onClick={close} aria-label="Fermer">×</button></div>
+        <div className="modal-body">
+          <p>Reprendre cette séance va renvoyer environ <b>{n} jetons</b>.</p>
+          <p className="small muted">La séance est longue : toute la conversation repart au modèle, et ça peut vider ta fenêtre de 5 h. Avec un résumé, Max écrit 30 lignes sur ce qui est fait, et la nouvelle demande part de là.</p>
+          {w.text && <p className="small">Ton message : « {w.text.length > 160 ? w.text.slice(0, 159) + '…' : w.text} »</p>}
+          <div className="row">
+            <button className="btn" onClick={() => choose('force')}>Reprendre quand même</button>
+            <button className="btn primary" autoFocus onClick={() => choose('summary')}>Nouvelle demande avec un résumé</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function Toasts() {
   const toasts = useOffice((s) => s.toasts);
   return (

@@ -210,6 +210,8 @@ export class Normalizer {
   readonly writers = new Map<string, string>();
   /** vrai dès que Claude Code a démarré (message init) */
   started = false;
+  /** la taille du contexte de Max au dernier échange (jetons), d'après Claude Code */
+  contextTokens = 0;
   sessionId = '';
 
   private emit: (ev: OfficeEvent) => void;
@@ -309,6 +311,8 @@ export class Normalizer {
   private leave(id: string, ok: boolean, usage?: Json) {
     if (!this.present.has(id)) return;
     this.present.delete(id);
+    // le rapport rendu compte comme une activité de la demande (Max n'est pas « bloqué » juste après)
+    this.seen(id);
     this.emit({ k: 'leave', who: id, ok, tokens: Number(usage?.total_tokens ?? 0), tools: Number(usage?.tool_uses ?? 0), ms: Number(usage?.duration_ms ?? 0) });
   }
 
@@ -336,6 +340,11 @@ export class Normalizer {
   private assistant(m: Json) {
     const who: string = m.parent_tool_use_id ?? 'chef';
     this.seen(who);
+    const u = m.message?.usage;
+    if (who === 'chef' && u) {
+      const n = Number(u.input_tokens ?? 0) + Number(u.cache_read_input_tokens ?? 0) + Number(u.cache_creation_input_tokens ?? 0) + Number(u.output_tokens ?? 0);
+      if (n > 0) this.contextTokens = n;
+    }
     const content = Array.isArray(m.message?.content) ? m.message.content : [];
     for (const c of content as Json[]) {
       if (c.type === 'text' && String(c.text ?? '').trim()) {

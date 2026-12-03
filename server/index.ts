@@ -62,12 +62,15 @@ const telegram = new Telegram({
   onMessage: (text, r) => {
     // « oui », « oui demande », « non » : la réponse à une permission en attente (sinon, un message pour Max)
     if (r.kind === 'perm' && bureau.hasPermissionAsk()) return bureau.answerLatestPermission(r.choice);
+    // « résumé » ou « reprendre » : la réponse à l'avertissement avant de reprendre une longue séance
+    if (r.kind === 'resume' && bureau.hasPendingResume()) return bureau.resumeChoice(r.choice).then(html);
     // 1A 2B, OK, KO : la réponse va à la mission qui a posé la question, même terminée
     return bureau.replyFromTelegram(text, r.kind === 'ok' || r.kind === 'ko' || r.kind === 'answers');
   },
   onDemande: (project, text) => bureau.remoteDemande(project, text),
   onStatus: () => bureau.statusText(),
   onStop: () => { bureau.stop(); return 'J’arrête l’équipe. ⏹'; },
+  onRefresh: async () => html(await bureau.refreshQuota()),
   onStatusChange: (status) => broadcast({ t: 'telegram', status }),
   log: (msg) => console.log(`  ·  ${msg}`),
 });
@@ -180,7 +183,14 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
       await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined });
       break;
     case 'resume':
-      await bureau.resume(str(m.missionId, 40));
+      // le bouton « Reprendre » : une longue séance demande d'abord ton accord
+      await bureau.resume(str(m.missionId, 40), { check: true });
+      break;
+    case 'resume_choice':
+      send({ t: 'toast', kind: 'info', text: await bureau.resumeChoice(m.choice === 'force' ? 'force' : 'summary', str(m.missionId, 40)) });
+      break;
+    case 'refresh_quota':
+      send({ t: 'toast', kind: 'info', text: await bureau.refreshQuota() });
       break;
     case 'say':
       bureau.say(str(m.text));
