@@ -6,7 +6,8 @@
 //   - « QUESTION » dans le message : il finit par une question (« Chef, j'ai 1 question… ») ;
 //   - « SILENCE » : il ne répond pas (une demande qui travaille encore).
 //   - FAKE_QUOTA=0.42 : la petite requête de mesure renvoie un rate_limit_event (5 h à 42 %) ;
-//   - FAKE_CONTEXT=200000 : la taille de contexte annoncée dans l'usage de ses réponses.
+//   - FAKE_CONTEXT=200000 : la taille de contexte annoncée dans l'usage de ses réponses ;
+//   - FAKE_ARGS_FILE=<fichier> : il y note ses arguments (une ligne JSON par lancement).
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -17,6 +18,7 @@ const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1
 if (args[0] === '--version') { console.log('2.1.327 (Claude Code)'); process.exit(0); }
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 const dir = path.join(process.env.CLAUDE_CONFIG_DIR ?? '/nonexistent', 'projects', 'fake');
+if (process.env.FAKE_ARGS_FILE) appendFileSync(process.env.FAKE_ARGS_FILE, JSON.stringify(args) + '\n');
 
 // la petite requête du bureau qui mesure l'énergie : une réponse, et c'est fini
 if (opt('--input-format') !== 'stream-json') {
@@ -50,8 +52,11 @@ if (opt('--input-format') !== 'stream-json') {
     appendFileSync(file, JSON.stringify({ text }) + '\n');
     if (text.includes('SILENCE')) return; // il « travaille » sans fin (pour couper le bureau en pleine demande)
     const reply = `Reçu : ${text.slice(-60)}. Je me souviens de ta première demande : « ${past[0].slice(0, 80)} ».${text.includes('QUESTION') ? ' Chef, j’ai 1 question : 1) A) oui B) non (je te conseille A) ?' : ''}`;
-    const usage = process.env.FAKE_CONTEXT ? { input_tokens: Number(process.env.FAKE_CONTEXT), output_tokens: 10 } : undefined;
-    out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: reply }], ...(usage ? { usage } : {}) } });
+    const usage = process.env.FAKE_CONTEXT ? { input_tokens: 0, cache_read_input_tokens: Number(process.env.FAKE_CONTEXT), output_tokens: 10 } : undefined;
+    // comme Claude Code : un échange peut arriver en plusieurs messages (même id, même usage)
+    const msg = { id: `msg_${randomUUID()}`, model: 'claude-haiku-5-5', role: 'assistant', content: [{ type: 'text', text: reply }], ...(usage ? { usage } : {}) };
+    out({ type: 'assistant', message: msg });
+    if (usage) out({ type: 'assistant', message: { ...msg, content: [] } });
     out({ type: 'result', subtype: 'success', is_error: false, result: reply, duration_ms: 5 });
   });
   process.stdin.on('end', () => process.exit(0));

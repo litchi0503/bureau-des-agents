@@ -46,9 +46,13 @@ export interface TrackView {
   /** la bascule de modèle (repli), s'il y en a eu une */
   switched: { from: string; to: string; at: number } | null;
   crashedAt: number;
+  /** sa consommation dans cette demande (jetons), et le contexte relu à son dernier échange (et le plus gros) */
+  tokens: number;
+  context: number;
+  maxContext: number;
 }
 
-export const emptyTrack = (): TrackView => ({ state: null, reason: '', stateAt: 0, timeline: [], lastAt: 0, model: '', effort: '', switched: null, crashedAt: 0 });
+export const emptyTrack = (): TrackView => ({ state: null, reason: '', stateAt: 0, timeline: [], lastAt: 0, model: '', effort: '', switched: null, crashedAt: 0, tokens: 0, context: 0, maxContext: 0 });
 
 export interface ChefView {
   say: string;
@@ -350,9 +354,12 @@ export const useOffice = create<S>((set, get) => ({
           t.state = state; t.reason = reason; t.stateAt = at;
           if (state === 'crashed') t.crashedAt = at;
         };
-        if (ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model') t.lastAt = at;
+        if (ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model' && ev.k !== 'usage') t.lastAt = at;
         if (ev.k === 'state') setState(ev.state, ev.reason ?? '');
-        else if (ev.k === 'model') { t.model = ev.model; t.effort = ev.effort; if (ev.from) t.switched = { from: ev.from, to: ev.model, at }; }
+        else if (ev.k === 'usage') {
+          const ctx = ev.input + ev.cacheWrite + ev.cacheRead;
+          t.tokens = (t.tokens ?? 0) + ctx + ev.output; t.context = ctx; t.maxContext = Math.max(t.maxContext ?? 0, ctx);
+        } else if (ev.k === 'model') { t.model = ev.model; t.effort = ev.effort; if (ev.from) t.switched = { from: ev.from, to: ev.model, at }; }
         else if (ev.k === 'hire' || ev.k === 'start') setState('working');
         else if (ev.k === 'ask') setState('waiting', ev.label);
         else if (ev.k === 'leave') setState(ev.ok ? 'done' : 'crashed', ev.ok ? '' : t.reason || 'N’a pas pu finir');

@@ -6,6 +6,7 @@ import { resumeMission } from '../net/link.ts';
 import { savePref, useOffice } from '../state/store.ts';
 import { fmtDate, tilde } from './format.ts';
 import { mdToHtml } from './md.ts';
+import { shortTokens } from '../../shared/usage.ts';
 
 function Frame({ title, sub, children, actions }: { title: React.ReactNode; sub?: React.ReactNode; children: React.ReactNode; actions?: React.ReactNode }) {
   const close = () => useOffice.setState({ modal: null });
@@ -152,7 +153,10 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
           {!d.commands.length && <p className="small muted">Aucune commande trouvée dans package.json, composer.json, Makefile ou scripts/.</p>}
           <button className="btn small ghost" onClick={() => setD({ ...d, commands: [...d.commands, { name: 'Tests', cmd: '', confirmed: false }] })}>+ Une commande</button>
         </div>
-        <h4 className="set-sec">À lire avant chaque demande</h4>
+        <h4 className="set-sec">À lire avant chaque demande <span className="muted small">(des fichiers précis, pas de dossier)</span></h4>
+        {!!p.readFirstWide?.length && (
+          <p className="small warn-text">Liste trop large, coûteux : {p.readFirstWide.join(', ')} {p.readFirstWide.length > 1 ? 'sont des dossiers' : 'est un dossier'}, relu à chaque demande. Retire-le et ajoute seulement les fichiers utiles.</p>
+        )}
         <div className="chips">
           {d.readFirst.map((f) => <button key={f} className="chip" onClick={() => setD({ ...d, readFirst: d.readFirst.filter((x) => x !== f) })}>{f} ✕</button>)}
           <input className="mini" value={newRead} placeholder="+ ajouter" onChange={(e) => setNewRead(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && newRead.trim()) { setD({ ...d, readFirst: [...d.readFirst, newRead.trim()] }); setNewRead(''); } }} />
@@ -235,11 +239,12 @@ export function CarnetRoom({ projectId }: { projectId: string }) {
             <h4 className="set-sec">Toutes les demandes</h4>
             {carnet.rows ? (
               <div className="carnet-table" role="table">
-                <div className="ct-row ct-head" role="row"><span>N°</span><span>Demande</span><span>Étape</span><span>État</span><span>Attend</span></div>
+                <div className="ct-row ct-head" role="row"><span>N°</span><span>Demande</span><span>Étape</span><span>État</span><span title="Les jetons de toute la demande : Max et ses agents">Conso</span><span>Attend</span></div>
                 {carnet.rows.slice().reverse().map((r) => (
                   <div key={r.id + r.title} className="ct-row" role="row">
                     <code>{r.id}</code><b>{r.title}</b><span>{r.step}</span>
                     <span className="dot-state" style={{ ['--c' as string]: STATE_COLOR(r.state) }}>{r.state}</span>
+                    <span className="muted">{carnet.missions[r.id]?.tokens ? shortTokens(carnet.missions[r.id].tokens!) : '—'}</span>
                     <span className="row">{r.state === 'À faire' && !project?.busy ? <button className="btn small" onClick={() => { send({ t: 'carnet_launch', projectId, id: r.id }); useOffice.setState({ modal: null }); }}>Lancer</button>
                       : carnet.missions[r.id] && !carnet.missions[r.id].working ? (
                         <>

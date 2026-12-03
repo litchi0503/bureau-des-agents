@@ -23,6 +23,7 @@ gardent l'extension `.ts`, et rien qui demande une vraie compilation (pas d'`enu
   (bloqué, planté), `history.ts` (l'historique des agents sur disque), `projects.ts` et `backlog.ts` (projets, carte, carnet),
   `telegram.ts`, `opener.ts` (ouvrir un dossier, WSL compris).
 - **`shared/settings.ts`** : les réglages (équipe, préréglages, garde-fou, suivi), partagés par le serveur et le navigateur.
+- **`shared/usage.ts`** : la consommation par demande (usage du flux, par modèle et par agent), l'alerte de contexte à 150 000.
 - **`shared/protocol.ts`** : tous les messages entre le serveur et le navigateur, et les événements (`OfficeEvent`) : `start`, `hire`,
   `act`, `report`, `leave`, `file`, `ask`, `end`… **`shared/activity.ts`** : les métiers, leurs outils, les textes affichés.
 - **`src/state/store.ts`** (zustand) range chaque événement, puis le transmet au moteur (`src/state/bus.ts` → `src/engine/world.ts`).
@@ -49,6 +50,9 @@ fournit le rythme de la musique (voir la boucle de `Office.tsx`).
 - Les hooks passés par `--settings` restent actifs en `--restricted` ; un hook PreToolUse reçoit `agent_type` et `agent_id` pour les
   appels d'un sous-agent, peut modifier l'appel (`updatedInput`) ou le refuser (code 2), et un hook qui attend ne bloque pas les autres.
 - Les limites propres à un modèle arrivent dans `rate_limit_event` (`rateLimitType` : `seven_day_opus`, `seven_day_sonnet`).
+- `--autocompact <jetons>` (au moins 100 000, vérifié sur 2.1.335) fixe le seuil du résumé automatique en `-p` : le résumé part
+  vers ce seuil moins une marge (≈ 83 000 pour 100 000), annoncé par `system/status` `compacting`. La variable
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` passerait avant : le bureau la retire. Un hook PreToolUse peut ajouter `additionalContext`.
 
 ## Les règles
 

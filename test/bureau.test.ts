@@ -328,3 +328,40 @@ test('Branche : le nom donné dans la demande, sinon automatique ; l’automatiq
   assert.equal(current(), m.branch);
   await until(done(b));
 });
+
+test('Économie : seuil de résumé passé à Claude Code, consommation par demande, dossier refusé dans « À lire »', async () => {
+  const { b } = await office('conso');
+  const argsFile = path.join(root, 'args-conso.jsonl');
+  process.env.FAKE_ARGS_FILE = argsFile;
+  process.env.FAKE_CONTEXT = '160000';
+  b.setSettings({ compactAt: 100_000 });
+  const dir = repo('conso');
+  mkdirSync(path.join(dir, 'docs'));
+  await b.addProject(dir);
+  const p = (await b.projectList())[0];
+  await b.updateProject(p.id, { chain: false });
+  await assert.rejects(b.updateProject(p.id, { readFirst: ['README.md', 'docs/'] }), /est un dossier/);
+  await b.start('Compte les fichiers', { projectId: p.id });
+  await until(done(b));
+  delete process.env.FAKE_ARGS_FILE;
+  delete process.env.FAKE_CONTEXT;
+  const launches = readFileSync(argsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]).filter((a) => a.includes('stream-json'));
+  const a = launches[0];
+  assert.equal(a[a.indexOf('--autocompact') + 1], '100000');
+  const m = b.current!.mission;
+  // chaque échange (160 010 jetons) arrive en deux messages du faux claude : compté une seule fois
+  const exchanges = b.current!.log.filter((l) => l.ev.k === 'say' && l.ev.who === 'chef').length;
+  assert.ok(exchanges >= 1);
+  assert.equal(b.current!.log.filter((l) => l.ev.k === 'usage').length, exchanges);
+  assert.equal(m.usage?.byAgent.chef.tokens, 160_010 * exchanges);
+  assert.equal(m.usage?.byModel['claude-haiku-5-5'].cacheRead, 160_000 * exchanges);
+  assert.match(m.final ?? '', /\n\nConsommation : [\d\s\u202f]+ jetons, dont 100 % de relecture de contexte ; agent le plus coûteux : Max/);
+  // au-delà de 150 000 : la note dans le journal, et la consigne envoyée à Max
+  assert.ok(b.current!.log.some((l) => l.ev.k === 'note' && /Contexte au-delà de 150 000 jetons/.test(l.ev.text)));
+  const carnet = await b.carnet(p.id);
+  assert.equal(carnet.missions['D-001']?.tokens, tokensOfMission(m));
+});
+
+function tokensOfMission(m: { usage?: { byModel: Record<string, { input: number; output: number; cacheWrite: number; cacheRead: number }> } }) {
+  return Object.values(m.usage?.byModel ?? {}).reduce((s, c) => s + c.input + c.output + c.cacheWrite + c.cacheRead, 0);
+}

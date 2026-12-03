@@ -720,6 +720,7 @@ select.versions { background: var(--surface2); color: var(--ink); border: 1px so
 .agent-facts span, .frise-wrap .k { font-size: 11px; color: var(--muted); font-weight: 600; }
 .agent-facts b { font-size: 13px; }
 .agent-facts small { font-size: 11px; color: var(--muted); }
+.agent-facts .heavy b, .agent-facts .heavy small { color: var(--orange); }
 .frise-wrap { display: grid; gap: 6px; }
 .frise { display: flex; height: 12px; border-radius: 6px; overflow: hidden; gap: 2px; background: #22222a; }
 .frise span { min-width: 3px; }
@@ -801,7 +802,7 @@ input.mini { height: 28px !important; width: 120px; border-radius: 999px !import
 .qcard { border: 1px solid #2b3b52; background: #121b27; } .qcard b { color: #93c5fd; }
 .tcard { border: 1px solid #4a3520; background: #24190f; } .tcard b { color: var(--orange2); }
 .carnet-table { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-.ct-row { display: grid; grid-template-columns: 70px 1fr 150px 150px 120px; gap: 12px; align-items: center; padding: 9px 13px; border-top: 1px solid var(--line); font-size: 13px; }
+.ct-row { display: grid; grid-template-columns: 70px 1fr 150px 150px 70px 120px; gap: 12px; align-items: center; padding: 9px 13px; border-top: 1px solid var(--line); font-size: 13px; }
 .ct-head { border-top: 0; background: var(--surface2); font: 700 11px var(--font); text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .pad { padding: 10px 13px; margin: 0; }
 @media (max-width: 760px) {

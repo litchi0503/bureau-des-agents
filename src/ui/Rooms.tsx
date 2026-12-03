@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { POLES, ROLE_TOOLS, ROLES, TOOL_INFO } from '../../shared/activity.ts';
 import { effortLabel, modelLabel } from '../../shared/settings.ts';
 import type { HistLine } from '../../shared/protocol.ts';
+import { CONTEXT_ALERT, shortTokens } from '../../shared/usage.ts';
 import { PASTILLE } from './pastille.ts';
 import { CarnetRoom, ProjectsRoom } from './Projects.tsx';
 import { TelegramRoom } from './Telegram.tsx';
@@ -113,7 +114,9 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
   const model = track?.model || entry?.model || '';
   const switched = track?.switched ?? (entry?.switched ? { from: entry.switched.split(' → ')[0], to: entry.switched.split(' → ')[1], at: 0 } : null);
   const effort = track?.effort || entry?.effort || '';
-  const tokens = live?.tokens || entry?.tokens || 0;
+  // la consommation : additionnée échange par échange (usage du flux), sinon le total donné au départ de l'agent
+  const tokens = track?.tokens || live?.tokens || entry?.tokens || 0;
+  const heavy = (track?.maxContext ?? 0) > CONTEXT_ALERT;
   const lines = (log?.lines ?? []).filter((l) => FILTERS.find((f) => f[0] === filter)![2](l.type));
   // la frise : la durée passée dans chaque état
   const timeline = track?.timeline ?? [];
@@ -138,7 +141,10 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
         <div><span>Modèle</span><b>{switched ? `${modelLabel(switched.from)} → ${modelLabel(switched.to)}` : model ? modelLabel(model.replace(/^claude-|-\d.*$/g, '')) : '—'}</b>{switched?.at ? <small>bascule à {new Date(switched.at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}</small> : null}</div>
         <div><span>Puissance</span><b>{effort ? effortLabel(effort) : '—'}</b></div>
         <div><span>Durée</span><b>{since ? fmtDuration(until - since) : '—'}</b></div>
-        <div><span>Consommation</span><b>{tokens ? `${tokens.toLocaleString('fr-FR')} jetons` : '—'}</b></div>
+        <div className={heavy ? 'heavy' : undefined} title={heavy ? `Contexte au-delà de ${shortTokens(CONTEXT_ALERT)} : chaque action relit tout. Max passe la suite à un agent neuf.` : undefined}>
+          <span>Consommation</span><b>{tokens ? `${tokens.toLocaleString('fr-FR')} jetons` : '—'}</b>
+          {track?.context ? <small>contexte : {shortTokens(track.context)}{heavy ? ' · trop gros' : ''}</small> : null}
+        </div>
       </div>
       {segs.length > 0 && (
         <div className="frise-wrap">

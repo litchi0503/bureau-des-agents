@@ -12,6 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { describeAct, NAMES, permissionText, roleOfType, ROLES, cut } from '../shared/activity.ts';
 import type { OfficeEvent, PlanItem, Quota, Role } from '../shared/protocol.ts';
+import { countOf } from '../shared/usage.ts';
 
 export interface ClaudeBinary { path: string; version: string }
 
@@ -57,6 +58,8 @@ export interface ProcessOptions {
   settings?: string;
   /** des dossiers en plus où l'équipe peut travailler (--add-dir) */
   addDirs?: string[];
+  /** résumer le contexte vers ce nombre de jetons (--autocompact, au moins 100 000) */
+  autocompact?: number;
   /** des variables d'environnement en plus (le jeton du hook) */
   env?: Record<string, string>;
 }
@@ -106,6 +109,8 @@ export class ClaudeProcess {
       '--append-system-prompt', o.appendSystemPrompt];
     if (o.model) args.push('--model', o.model);
     if (o.effort) args.push('--effort', o.effort);
+    // le résumé automatique du contexte, plus tôt que le défaut de Claude Code (vers 400 000 jetons)
+    if (o.autocompact) args.push('--autocompact', String(o.autocompact));
     if (o.resume) args.push('--resume', o.resume);
     if (o.allowedTools.length) args.push('--allowedTools', o.allowedTools.join(','));
     if (o.settings) args.push('--settings', o.settings);
@@ -126,6 +131,8 @@ export class ClaudeProcess {
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
       ...(o.env ?? {}),
     };
+    // la variable de Claude Code passerait avant --autocompact : c'est le réglage du bureau qui compte
+    if (o.autocompact) delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     if (!o.useApiKey) { delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; }
     const p = spawn(o.bin, args, { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc = p;
@@ -201,6 +208,7 @@ export class Normalizer {
   private whoOfTool = new Map<string, string>();      // appel d'outil → qui l'a fait
   private agentOfTask = new Map<string, string>();    // task_id → membre de l'équipe
   private reported = new Set<string>();
+  private counted = new Set<string>();             // les échanges déjà comptés (message.id)
   private typing = new Map<string, string>();         // texte en cours d'écriture, par agent
   private typingSentAt = new Map<string, number>();
   private pendingInputs = new Map<string, unknown>(); // demandes de permission → entrée de l'outil
@@ -341,6 +349,13 @@ export class Normalizer {
     const who: string = m.parent_tool_use_id ?? 'chef';
     this.seen(who);
     const u = m.message?.usage;
+    // la consommation : un échange avec le modèle peut arriver en plusieurs messages (un par bloc), avec le même usage
+    const mid = String(m.message?.id ?? '');
+    const count = countOf(u);
+    if (count && (!mid || !this.counted.has(mid))) {
+      if (mid) this.counted.add(mid);
+      this.emit({ k: 'usage', who, model: String(m.message?.model ?? ''), ...count });
+    }
     if (who === 'chef' && u) {
       const n = Number(u.input_tokens ?? 0) + Number(u.cache_read_input_tokens ?? 0) + Number(u.cache_creation_input_tokens ?? 0) + Number(u.output_tokens ?? 0);
       if (n > 0) this.contextTokens = n;
