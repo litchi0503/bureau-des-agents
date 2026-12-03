@@ -1,5 +1,5 @@
 // Max sur Telegram : le bureau envoie ses alertes (planté, questions, pause café, demande terminée…) et lit tes
-// réponses (« 1A 2B », « OK », « KO 3 : … ») et tes commandes (/demande, /status, /stop, /aide).
+// réponses (« 1A 2B », « OK », « KO 3 : … ») et tes commandes (/demande, /status, /stop, /actualiser, /aide).
 //
 // Sécurité : le jeton du bot et ton chat ne quittent jamais ce fichier, rangé sur ton PC hors des projets et des
 // missions (~/.config/bureau-des-agents/telegram.json, droits 600). Ils ne sont jamais renvoyés au navigateur,
@@ -23,7 +23,9 @@ export type Reply =
   | { kind: 'ok' }
   | { kind: 'ko'; n: number | null; text: string }
   | { kind: 'answers'; list: { n: number; choice: string }[] }
-  | { kind: 'command'; name: 'demande' | 'status' | 'stop' | 'aide' | 'start'; arg: string }
+  | { kind: 'command'; name: 'demande' | 'status' | 'stop' | 'actualiser' | 'aide' | 'start'; arg: string }
+  /** la réponse à l'avertissement avant de reprendre une longue séance : un résumé (conseillé) ou reprendre quand même */
+  | { kind: 'resume'; choice: 'summary' | 'force' }
   /** la réponse à une permission demandée par le bureau : oui (une fois), oui pour cette demande, non */
   | { kind: 'perm'; choice: 'once' | 'request' | 'no' }
   | { kind: 'text'; text: string };
@@ -31,12 +33,14 @@ export type Reply =
 /** Ce que tu as écrit au bot : une réponse à Max, une commande, ou un message libre. */
 export function parseReply(raw: string): Reply {
   const t = raw.trim();
-  const cmd = /^\/(demande|status|stop|aide|help|start)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(t);
+  const cmd = /^\/(demande|status|stop|actualiser|aide|help|start)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(t);
   if (cmd) { const n = cmd[1].toLowerCase(); return { kind: 'command', name: (n === 'help' ? 'aide' : n) as 'demande', arg: (cmd[2] ?? '').trim() }; }
   if (/^ok[.!]?$/i.test(t)) return { kind: 'ok' };
   if (/^oui[.!]?$/i.test(t)) return { kind: 'perm', choice: 'once' };
   if (/^oui\s+(pour\s+)?(cette\s+|la\s+)?(demande|toute la demande)[.!]?$/i.test(t)) return { kind: 'perm', choice: 'request' };
   if (/^non[.!]?$/i.test(t)) return { kind: 'perm', choice: 'no' };
+  if (/^(le\s+)?r[ée]sum[ée][.!]?$/i.test(t)) return { kind: 'resume', choice: 'summary' };
+  if (/^reprendre(\s+quand\s+m[êe]me)?[.!]?$/i.test(t)) return { kind: 'resume', choice: 'force' };
   const ko = /^ko\b\s*(\d+)?\s*[:.,-]?\s*([\s\S]*)$/i.exec(t);
   if (ko) return { kind: 'ko', n: ko[1] ? Number(ko[1]) : null, text: ko[2].trim() };
   if (/^(\s*\d+\s*\)?\s*[A-Za-z]\b[\s,;]*)+$/.test(t)) {
@@ -54,6 +58,7 @@ export function replyForMax(r: Reply): string | null {
     case 'answers': return `Mes réponses : ${r.list.map((a) => `${a.n}) ${a.choice}`).join(', ')}. (réponse envoyée par Telegram)`;
     case 'text': return `${r.text} (message envoyé par Telegram)`;
     case 'perm': return `${r.choice === 'no' ? 'Non' : 'Oui'} (message envoyé par Telegram)`;
+    case 'resume': return `${r.choice === 'force' ? 'Reprendre' : 'Résumé'} (message envoyé par Telegram)`;
     default: return null;
   }
 }
@@ -65,6 +70,8 @@ export interface TelegramHooks {
   onDemande: (project: string, text: string) => Promise<string>;
   onStatus: () => string;
   onStop: () => string;
+  /** /actualiser : mesurer la consommation tout de suite (et lever la pause café si on est sous le plafond) */
+  onRefresh: () => Promise<string>;
   onStatusChange: (s: TelegramStatus) => void;
   log: (msg: string) => void;
 }
@@ -209,6 +216,7 @@ export class Telegram {
       if (r.name === 'aide' || r.name === 'start') answer = AIDE;
       else if (r.name === 'status') answer = this.hooks.onStatus();
       else if (r.name === 'stop') answer = this.hooks.onStop();
+      else if (r.name === 'actualiser') answer = await this.hooks.onRefresh().catch((e) => html(e instanceof Error ? e.message : String(e)));
       else {
         const [project, ...rest] = r.arg.split(/\s+/);
         answer = !project || !rest.length ? 'Écris : /demande &lt;projet&gt; &lt;ce que tu veux&gt;' : await this.hooks.onDemande(project, rest.join(' ')).catch((e) => html(e instanceof Error ? e.message : String(e)));
@@ -225,5 +233,6 @@ const AIDE = `<b>Ce que je sais faire</b>
 /demande &lt;projet&gt; &lt;texte&gt; : une nouvelle demande (ajoutée au carnet, lancée si le projet est libre)
 /status : où en est l'équipe
 /stop : tout arrêter
+/actualiser : mesurer la consommation tout de suite (reprend après la pause café si on est sous le plafond)
 Pour répondre à mes questions : <code>1A 2B</code>, <code>OK</code> (je suis mes conseils) ou <code>KO 3 : …</code>
 Pour une permission : <code>oui</code> (une fois), <code>oui demande</code> (pour toute la demande) ou <code>non</code>`;

@@ -9,6 +9,14 @@ export function blockedFor(now: number, lastSeen: number, delayMin: number, wait
   return min >= delayMin ? min : 0;
 }
 
+/**
+ * Depuis quand Max est inactif : sa dernière action, ou celle de n'importe quel agent de la demande (un rapport rendu
+ * compris). Tant que son équipe travaille, Max attend : ce n'est pas un blocage.
+ */
+export function chefLastActivity(lastSeen: ReadonlyMap<string, number>, busySince: number | null): number {
+  return Math.max(busySince ?? 0, ...lastSeen.values());
+}
+
 export interface EndInfo {
   code: number | null;
   signal: string | null;

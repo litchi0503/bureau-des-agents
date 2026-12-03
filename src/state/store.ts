@@ -6,7 +6,7 @@ import { defaultSettings } from '../../shared/settings.ts';
 import { setPlaces } from '../engine/layout.ts';
 import { world } from '../engine/instance.ts';
 import type {
-  ActKind, ClaudeInfo, ClientMsg, FileInfo, MissionInfo, MissionStats, OfficeEvent, PlanItem, Quota, Role, ServerMsg, Settings, TeamEntry, TelegramStatus, VersionInfo, PauseInfo, ProjectInfo, AgentState, HistEntry, HistLine, CarnetInfo,
+  ActKind, ClaudeInfo, ClientMsg, FileInfo, MissionInfo, MissionStats, OfficeEvent, PlanItem, Quota, Role, ServerMsg, Settings, TeamEntry, TelegramStatus, VersionInfo, PauseInfo, RefreshInfo, ResumeWarn, ProjectInfo, AgentState, HistEntry, HistLine, CarnetInfo,
 } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
 import { say } from '../audio/voice.ts';
@@ -90,6 +90,10 @@ interface S {
   telegram: TelegramStatus | null;
   /** la pause café en cours (bulle de Max, reprise automatique) */
   pause: PauseInfo | null;
+  /** « Actualiser » : mesure en cours, et quand le bouton se réactive */
+  refresh: RefreshInfo;
+  /** reprendre cette séance renverrait beaucoup de jetons : le bureau demande d'abord */
+  resumeWarn: ResumeWarn | null;
   /** les projets (dossiers existants) enregistrés */
   projects: ProjectInfo[];
   /** le projet choisi pour la prochaine demande ('' = un nouveau dossier de demande) */
@@ -183,6 +187,8 @@ export const useOffice = create<S>((set, get) => ({
   quota: null,
   telegram: null,
   pause: null,
+  refresh: { busy: false, until: 0 },
+  resumeWarn: null,
   projects: [],
   projectId: pref('projectId', ''),
   browse: null,
@@ -245,7 +251,7 @@ export const useOffice = create<S>((set, get) => ({
     const s = get();
     switch (m.t) {
       case 'hello': {
-        set({ claude: m.claude, dir: m.dir, settings: m.settings, quota: m.quota, missions: m.missions, pause: m.pause ?? null, projects: m.projects ?? [] });
+        set({ claude: m.claude, dir: m.dir, settings: m.settings, quota: m.quota, missions: m.missions, pause: m.pause ?? null, projects: m.projects ?? [], ...(m.refresh ? { refresh: m.refresh } : {}) });
         world.setPause(!!m.pause);
         placesFrom(m.settings);
         if (s.replaying) break;
@@ -311,6 +317,12 @@ export const useOffice = create<S>((set, get) => ({
         break;
       case 'toast':
         get().toast(m.kind, m.text);
+        break;
+      case 'refresh':
+        set({ refresh: m.refresh });
+        break;
+      case 'resume_warn':
+        set({ resumeWarn: m.warn });
         break;
       case 'resume_failed':
         set({ resumeFailed: { missionId: m.missionId, title: m.title, reason: m.reason } });

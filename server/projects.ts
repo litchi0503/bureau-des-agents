@@ -173,6 +173,49 @@ export async function prepareBranch(repo: string, base: string, branch: string, 
   return { ok: r.ok, note: r.ok ? `Branche ${branch} créée depuis ${from}.` : r.err };
 }
 
+/** Un nom de branche que git accepte (sans « .. », « @{ », « .lock »…). */
+export function validBranch(b: string): boolean {
+  return b.length <= 100 && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(b) && !/\.\.|\/\/|\/\.|\.lock$|[/.]$/.test(b) && b !== 'HEAD';
+}
+
+/**
+ * Le nom de branche donné dans la demande (« sur la branche bureau/export-csv », « branche `fix-42` »…), ou null.
+ * Un nom interdit (branches interdites du projet, la base) n'est pas retenu : le bureau garde alors son nom automatique.
+ */
+export function branchFromRequest(text: string, forbidden: string[], base: string): string | null {
+  const found: string[] = [];
+  for (const m of text.matchAll(/\bbranch(?:e)?\s+(?:git\s+)?[«"'`“]\s*([^\s»"'`”]+)\s*[»"'`”]/gi)) found.push(m[1]);
+  // sans guillemets : seulement un nom qui ressemble à une branche (avec / - _ . ou un chiffre), pas « la branche de travail »
+  for (const m of text.matchAll(/\bbranch(?:e)?\s+(?:git\s+)?([A-Za-z0-9][\w./-]*)/gi)) if (/[/_.\d-]/.test(m[1])) found.push(m[1]);
+  for (const m of text.matchAll(/(?:^|[\s(«"'`“])(bureau\/[\w./-]+)/g)) found.push(m[1]);
+  for (const raw of found) {
+    const b = raw.replace(/[.,;:!?)]+$/, '');
+    if (!validBranch(b) || b === base || forbidden.includes(b)) continue;
+    return b;
+  }
+  return null;
+}
+
+/**
+ * Supprime en local une branche créée par le bureau restée sans commit (rien ne se perd : aucun commit propre).
+ * Si on est dessus, on revient sur la base, seulement si l'arbre est propre.
+ */
+export async function dropEmptyBranch(repo: string, base: string, branch: string): Promise<'deleted' | 'commits' | 'dirty' | 'missing' | 'error'> {
+  if (!(await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).ok) return 'missing';
+  const refs: string[] = [];
+  for (const r of [`refs/heads/${base}`, `refs/remotes/origin/${base}`]) if ((await git(repo, ['rev-parse', '--verify', '--quiet', r])).ok) refs.push(r);
+  if (!refs.length) return 'error';
+  const count = await git(repo, ['rev-list', '--count', `refs/heads/${branch}`, '--not', ...refs]);
+  if (!count.ok) return 'error';
+  if (count.out !== '0') return 'commits';
+  if ((await git(repo, ['branch', '--show-current'])).out === branch) {
+    if (await dirtyTree(repo)) return 'dirty';
+    if (!(await git(repo, ['switch', base])).ok) return 'error';
+  }
+  // -D : la branche n'a aucun commit à elle (vérifié juste au-dessus), mais peut être en avance sur la base locale (origin/base)
+  return (await git(repo, ['branch', '-D', branch])).ok ? 'deleted' : 'error';
+}
+
 /** Le texte de la carte, et le diff depuis son commit (court), pour les consignes de Max. */
 export async function mapContext(repo: string, mapFile: string): Promise<{ map: string | null; commit: string | null; diff: string | null }> {
   const map = await readFile(mapFile, 'utf8').catch(() => null);

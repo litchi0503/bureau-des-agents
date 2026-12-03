@@ -210,3 +210,121 @@ test('Au redémarrage : les agents d’une demande coupée passent à « Interro
   assert.ok(existsSync(path.join(third.b.dir, '.bureau')));
   assert.ok(readdirSync(path.join(third.b.dir, '.bureau', 'historique')).length > 0);
 });
+
+test('Actualiser : pause gardée au plafond, levée sous le plafond (état périmé effacé), au plus un clic toutes les 30 s', async () => {
+  const { b } = await office('actualiser');
+  await b.start('SILENCE au travail');
+  await until(() => !!b.current?.live?.norm.started);
+  const m = b.current!.mission;
+  // un quota simulé à 90 % (plafond : 80 %) : pause café
+  (b as unknown as { setQuota: (q: object) => void }).setQuota({ fiveHour: 0.9, resetsAt: Math.floor(Date.now() / 1000) + 3 * 3600 });
+  await until(() => b.pauseInfo()?.missionId === m.id && b.current?.mission.status !== 'working', 10000);
+  // la vraie mesure dit : toujours au plafond
+  process.env.FAKE_QUOTA = '0.95';
+  assert.match(await b.refreshQuota(), /^Toujours au plafond, reprise vers \d\d:\d\d$/);
+  assert.ok(b.pauseInfo(), 'la pause reste');
+  // anti double clic : au plus une mesure toutes les 30 s
+  assert.match(await b.refreshQuota(), /réessaie dans \d+ s/);
+  b.refreshGapMs = 0;
+  // sous le plafond : la pause est levée et la demande reprend sa séance (deux clics en même temps : une seule mesure)
+  process.env.FAKE_QUOTA = '0.2';
+  const [r1, r2] = await Promise.all([b.refreshQuota(), b.refreshQuota()]);
+  delete process.env.FAKE_QUOTA;
+  assert.equal(r1, 'Reprise');
+  assert.equal(r2, 'Mesure en cours…');
+  assert.equal(b.pauseInfo(), null);
+  assert.equal(b.quota?.fiveHour, 0.2);
+  await until(() => b.current?.mission.status === 'done' && /mène la mission à son terme/.test(b.current.mission.final ?? ''));
+  assert.match(b.current!.mission.final ?? '', /première demande : « SILENCE au travail »/, 'même séance (--resume)');
+  // la pause enregistrée est effacée du disque
+  await new Promise((r) => setTimeout(r, 1300));
+  const saved = JSON.parse(readFileSync(path.join(b.dir, '.bureau', 'state.json'), 'utf8'));
+  assert.equal(saved.pause, undefined);
+  assert.equal(saved.quota.fiveHour, 0.2);
+});
+
+test('Longue séance : avertissement avant de la reprendre, « Reprendre quand même » ou « Nouvelle demande avec un résumé »', async () => {
+  const { b, msgs } = await office('economie');
+  process.env.FAKE_CONTEXT = '200000';
+  await b.start('Une longue mission avec des captures QUESTION');
+  await until(done(b));
+  delete process.env.FAKE_CONTEXT;
+  const m = b.current!.mission;
+  assert.equal(m.contextTokens, 200010);
+  // un message dans la mission terminée : gardé, rien n'est envoyé, le bureau demande
+  assert.match(String(b.say('Et la suite ?')), /environ 200\s000 jetons/);
+  const warn = msgs.find((x): x is Extract<ServerMsg, { t: 'resume_warn' }> => x.t === 'resume_warn');
+  assert.equal(warn?.warn.text, 'Et la suite ?');
+  assert.equal(b.current!.mission.status, 'done');
+  assert.match(await b.resumeChoice('force', m.id), /Transmis à Max/);
+  await until(() => b.current?.mission.status === 'done' && /Et la suite/.test(b.current.mission.final ?? ''));
+  // le bouton « Reprendre » d'une mission rangée : même règle
+  b.close();
+  assert.equal(await b.resume(m.id, { check: true }), false);
+  assert.equal(b.current, null);
+  // Telegram : la question est posée sur Telegram, et « résumé » lance une nouvelle demande qui part d'un résumé
+  const r = await b.replyFromTelegram('Mes réponses : 1) A. (réponse envoyée par Telegram)', true);
+  assert.match(r, /environ 200\s000 jetons/);
+  assert.match(r, /résumé/);
+  assert.ok(b.hasPendingResume());
+  assert.match(await b.resumeChoice('summary'), /résumé/);
+  const next = b.current!.mission;
+  assert.equal(next.contextFrom, m.id);
+  assert.match(next.title, /^Suite de « Une longue mission/);
+  assert.match(next.prompt, /écris resume\.md/);
+  assert.match(next.prompt, /1\) A/);
+  assert.match(readFileSync(path.join(next.folder, 'interne', 'ancienne-seance.md'), 'utf8'), /Une longue mission avec des captures/);
+  await until(done(b));
+});
+
+test('Lecture seule : relue à chaque outil, et Max est prévenu quand l’accès change pendant la demande', async () => {
+  const { b, evs } = await office('lecture');
+  const dir = repo('lecture');
+  await b.addProject(dir);
+  const p = (await b.projectList())[0];
+  await b.updateProject(p.id, { chain: false });
+  assert.notEqual(b.project(p.id)!.access, 'read');
+  await b.start('SILENCE analyse le code', { projectId: p.id });
+  await until(() => !!b.current?.live?.norm.started);
+  const folder = b.current!.mission.folder;
+  const write = (file: string) => b.onHook({ tool_name: 'Write', tool_input: { file_path: file, content: 'x' } });
+  const bash = (command: string) => b.onHook({ tool_name: 'Bash', tool_input: { command }, cwd: dir });
+  assert.equal((await write(path.join(dir, 'a.txt'))).exit, 0);
+  // pendant la demande, les autres réglages attendent sa fin
+  await assert.rejects(b.updateProject(p.id, { name: 'autre' }), /attends/);
+  // l'interface renvoie la fiche entière : seul l'accès change, ça passe pendant la demande
+  await b.updateProject(p.id, { ...b.project(p.id)!, access: 'read' });
+  assert.equal((await write(path.join(dir, 'a.txt'))).exit, 2);
+  assert.equal((await bash('git add -A && git commit -m x')).exit, 2);
+  assert.equal((await bash('echo x > notes.txt')).exit, 2);
+  assert.equal((await write(path.join(folder, 'plan.md'))).exit, 0);
+  assert.equal((await bash('git status')).exit, 0);
+  assert.ok(evs().some((e) => e.k === 'note' && /Accès du projet changé : Lecture seule/.test(e.text)));
+  b.stop();
+});
+
+test('Branche : le nom donné dans la demande, sinon automatique ; l’automatique sans commit est supprimée à la fin', async () => {
+  const { b } = await office('branches');
+  const dir = repo('branches');
+  const branches = () => execFileSync('git', ['branch', '--format=%(refname:short)'], { cwd: dir }).toString();
+  const current = () => execFileSync('git', ['branch', '--show-current'], { cwd: dir }).toString().trim();
+  await b.addProject(dir);
+  const p = (await b.projectList())[0];
+  await b.updateProject(p.id, { chain: false });
+  await b.start('Ajoute un export sur la branche bureau/export-csv', { projectId: p.id });
+  await until(done(b));
+  assert.equal(b.current!.mission.branch, 'bureau/export-csv');
+  assert.ok(!b.current!.mission.branchAuto);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.match(branches(), /bureau\/export-csv/, 'une branche nommée par toi est gardée');
+  await b.start('Une petite analyse', { projectId: p.id });
+  const m = b.current!.mission;
+  assert.match(m.branch ?? '', /^bureau\/d-002-/);
+  await until(() => m.status === 'done' && m.branchGone === true);
+  assert.ok(!branches().includes(m.branch!));
+  assert.equal(current(), 'main');
+  // la demande reprend : la branche est recréée
+  b.say('Encore un détail');
+  assert.equal(current(), m.branch);
+  await until(done(b));
+});

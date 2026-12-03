@@ -4,28 +4,29 @@
 //   - « .bureau/ » (caché) : l'état du bureau et l'enregistrement de chaque mission (pour la rejouer).
 // Une mission = une séance Claude Code lancée dans le dossier de la mission. On peut lui reparler
 // une fois finie (retouches) : la même séance reprend.
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { existsSync, readdirSync, readFileSync, renameSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { appendFile, copyFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
-import type { AgentState, ClaudeInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
+import type { AgentState, ClaudeInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
 import { agentsJson, ALWAYS_ALLOWED, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
-import { defaultSettings, lightRequest, mergeSettings, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
+import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
 import { checkReviewBash, checkReviewWrite } from './policy.ts';
 import { guardDecision } from './guard.ts';
 import { History } from './history.ts';
 import { openPath } from './opener.ts';
-import { dirtyTree, enrich, ensureCommitHook, git, listDirs, mapContext, newProject, prepareBranch, projectHome, ProjectLocks, signaturesBeforePush, slug } from './projects.ts';
+import { branchFromRequest, dirtyTree, dropEmptyBranch, enrich, ensureCommitHook, git, listDirs, mapContext, newProject, prepareBranch, projectHome, ProjectLocks, signaturesBeforePush, slug } from './projects.ts';
 import { addRow, EMPTY_BACKLOG, nextId, parseBacklog, questionCount, setRow } from './backlog.ts';
-import { classifyBash, checkReadOnlyWrite, gitVerdict, isMergeToBase, withHint, type Ask, type GitContext } from './policy.ts';
+import { classifyBash, checkReadOnlyBash, checkReadOnlyWrite, gitVerdict, isMergeToBase, withHint, type Ask, type GitContext } from './policy.ts';
 import type { ProjectBrief } from './team.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
-import { blockedFor, crashReason, resultError } from './watchdog.ts';
+import { blockedFor, chefLastActivity, crashReason, resultError } from './watchdog.ts';
+import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
 
 const RULES_FILE = 'Règlement du bureau.md';
 const HOOK_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'hook.ts');
@@ -168,13 +169,20 @@ interface Current {
   baseOpen?: boolean;
   /** les permissions accordées « pour cette demande » (leurs clés) */
   permKeys: Set<string>;
+  /** des messages du bureau pour Max (accès du projet changé…), ajoutés en tête de ton prochain message */
+  notices: string[];
+  /** « Reprendre quand même » : le prochain message reprend la séance sans nouvel avertissement */
+  resumeOk?: boolean;
 }
+
+/** Un message gardé le temps que tu choisisses : reprendre une longue séance, ou repartir d'un résumé. */
+interface PendingResume { missionId: string; text: string; via: 'ui' | 'telegram' }
 
 function newCurrent(mission: MissionInfo, extra: Partial<Current> = {}): Current {
   return {
     mission, log: [], live: null, names: new Set(), watcher: null, fileTimers: new Map(), idleTimer: null,
     busySince: null, stopAsked: false, lastChefText: '', slots: new Map(), waiters: [], models: new Map(),
-    states: new Map(), relaunched: new Set(), permKeys: new Set(), ...extra,
+    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], ...extra,
   };
 }
 
@@ -254,6 +262,8 @@ export class Bureau {
       try {
         const s = JSON.parse(await readFile(this.stateFile, 'utf8')) as Partial<State>;
         this.state = { ...s, missions: Array.isArray(s.missions) ? s.missions : [], settings: mergeSettings(initialSettings(), s.settings), pause: s.pause, quota: s.quota };
+        // l'ancien préréglage Équilibré (Max en Fable) passe au nouveau (Max en Opus)
+        this.state.settings.team = migrateTeam(this.state.settings.team);
         // la dernière mesure d'énergie : le bureau l'affiche dès l'ouverture (elle se périme toute seule à la recharge)
         this.quota = s.quota ?? null;
       } catch { /* état illisible : on repart proprement */ }
@@ -301,6 +311,7 @@ export class Bureau {
     return {
       t: 'hello', claude: this.claudeInfo(), dir: this.dir, settings: this.settings, quota: this.quota,
       missions: this.missions(), current: c ? { mission: c.mission, log: c.log } : null, pause: this.pauseInfo(), projects: this.projects,
+      refresh: this.refreshInfo(),
     };
   }
 
@@ -364,37 +375,86 @@ export class Bureau {
 
   /**
    * Claude Code n'envoie pas toujours la mesure d'énergie pendant une mission : on la demande donc avec une toute petite
-   * requête (un mot, modèle léger), au démarrage puis toutes les 2 minutes tant qu'une mission travaille.
+   * requête (une ligne, Haiku, puissance faible, sans outil ni séance gardée), au démarrage puis toutes les 2 minutes tant
+   * qu'une mission travaille. Renvoie la mesure lue (ou null). Deux demandes en même temps partagent la même requête.
    */
-  private probing = false;
-  async probeQuota() {
-    if (!this.claude || this.probing) return;
-    this.probing = true;
-    try {
-      const env = { ...process.env };
-      if (process.env.BUREAU_USE_API_KEY !== '1') { delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; }
-      const out = await new Promise<string>((resolve) => {
-        const p = execFile(this.claude!.path, ['-p', '--model', 'haiku', '--restricted', '--output-format', 'stream-json', '--verbose'],
-          { cwd: os.tmpdir(), env, timeout: 90000, maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => resolve(String(stdout ?? '')));
-        p.stdin?.end('ok\n');
-      });
-      for (const line of out.split('\n')) {
-        if (!line.includes('rate_limit_event')) continue;
-        try {
-          const m = JSON.parse(line);
-          if (m.type !== 'rate_limit_event') continue;
-          const part = quotaFromEvent(m);
-          if (Object.keys(part).length) this.setQuota(part);
-        } catch { /* ligne abîmée */ }
-      }
-    } finally {
-      this.probing = false;
+  private probing: Promise<Partial<Quota> | null> | null = null;
+  probeQuota(): Promise<Partial<Quota> | null> {
+    if (!this.claude) return Promise.resolve(null);
+    this.probing ??= this.measure().finally(() => { this.probing = null; });
+    return this.probing;
+  }
+
+  private async measure(): Promise<Partial<Quota> | null> {
+    const env = { ...process.env };
+    if (process.env.BUREAU_USE_API_KEY !== '1') { delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; }
+    const args = ['-p', '--model', 'haiku', '--effort', 'low', '--restricted', '--tools', '', '--no-session-persistence', '--output-format', 'stream-json', '--verbose'];
+    const out = await new Promise<string>((resolve) => {
+      const p = execFile(this.claude!.path, args, { cwd: os.tmpdir(), env, timeout: 90000, maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => resolve(String(stdout ?? '')));
+      p.stdin?.end('Réponds juste : ok\n');
+    });
+    let got: Partial<Quota> | null = null;
+    for (const line of out.split('\n')) {
+      if (!line.includes('rate_limit_event')) continue;
+      try {
+        const m = JSON.parse(line);
+        if (m.type !== 'rate_limit_event') continue;
+        const part = quotaFromEvent(m);
+        if (Object.keys(part).length) { got = { ...(got ?? {}), ...part }; this.setQuota(part); }
+      } catch { /* ligne abîmée */ }
     }
+    return got;
   }
 
   private startProbing() {
     setTimeout(() => { void this.probeQuota(); }, 3000).unref();
     setInterval(() => { if (this.current?.mission.status === 'working') void this.probeQuota(); }, 2 * 60 * 1000).unref();
+  }
+
+  // ── « Actualiser » : mesurer tout de suite (après un reset de l'abonnement, par exemple) ──
+  /** au plus une mesure demandée toutes les 30 s */
+  refreshGapMs = 30_000;
+  private refreshAt = 0;
+  private refreshing = false;
+  refreshInfo(): RefreshInfo { return { busy: this.refreshing, until: this.refreshAt + this.refreshGapMs }; }
+
+  /**
+   * Mesure la consommation réelle, met les jauges à jour, puis : sous le plafond, la pause café est levée (et effacée)
+   * et la demande en pause reprend sa séance ; toujours au plafond, la pause reste, avec la nouvelle heure de reprise.
+   * Renvoie la phrase à afficher (et à envoyer sur Telegram).
+   */
+  async refreshQuota(): Promise<string> {
+    const now = Date.now();
+    if (this.refreshing) return 'Mesure en cours…';
+    if (now - this.refreshAt < this.refreshGapMs) return `Mesure déjà faite il y a un instant : réessaie dans ${Math.ceil((this.refreshAt + this.refreshGapMs - now) / 1000)} s.`;
+    if (!this.claude) throw new Error('Claude Code n’est pas installé sur cet ordinateur.');
+    this.refreshing = true;
+    this.refreshAt = now;
+    this.broadcast({ t: 'refresh', refresh: this.refreshInfo() });
+    try {
+      // l'état périmé : les limites propres à un modèle déjà rechargées, et la bascule « quota plein » notée avant
+      this.limits.clear();
+      if (this.quota?.models) for (const [k, v] of Object.entries(this.quota.models)) if (!v.resetsAt || v.resetsAt * 1000 <= now) delete this.quota.models[k];
+      const part = await this.probeQuota().catch(() => null);
+      if (!part) return 'Mesure impossible : Claude Code n’a pas donné la consommation. Réessaie dans un moment.';
+      const q = this.quota;
+      const measured = q ? `5 h ${Math.round(q.fiveHour * 100)} %${q.sevenDay !== undefined ? `, semaine ${Math.round(q.sevenDay * 100)} %` : ''}` : '';
+      const p = this.state.pause;
+      if (!p) return `Consommation mesurée : ${measured}.`;
+      const why = this.limitReason();
+      if (why) {
+        p.resumeAt = why.resumeAt;
+        this.save();
+        this.armPause();
+        const hm = new Date(why.resumeAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+        return `Toujours au plafond, reprise vers ${why.resumeAt - now < 20 * 3_600_000 ? hm : whenFr(why.resumeAt)}`;
+      }
+      if (this.current?.mission.status === 'working' && this.current.mission.id !== p.missionId) return 'Sous le plafond, mais une autre demande travaille : la reprise suivra.';
+      return (await this.liftPause(p, 'Reprise (consommation actualisée)')) ? 'Reprise' : 'Sous le plafond, mais la reprise a échoué (voir le journal).';
+    } finally {
+      this.refreshing = false;
+      this.broadcast({ t: 'refresh', refresh: this.refreshInfo() });
+    }
   }
 
   pauseInfo() { const p = this.state.pause; return p ? { missionId: p.missionId, resumeAt: p.resumeAt } : null; }
@@ -414,28 +474,35 @@ export class Bureau {
     const p = this.state.pause;
     this.pauseTimer = null;
     if (!p) return;
-    const retry = (ms: number) => { this.pauseTimer = setTimeout(() => { void this.endPause(); }, ms); };
     // une mesure fraîche (la dernière date peut-être d'avant le reset), puis : une autre fenêtre est peut-être encore pleine
     await this.probeQuota().catch(() => {});
     const why = this.limitReason();
     if (why) { p.resumeAt = why.resumeAt; this.save(); this.armPause(); return; }
     // une autre mission est en cours : on ne la dérange pas
-    if (this.current?.mission.status === 'working') return retry(5 * 60 * 1000);
+    if (this.current?.mission.status === 'working') { this.pauseTimer = setTimeout(() => { void this.endPause(); }, 5 * 60 * 1000); return; }
+    await this.liftPause(p, 'Reprise après la pause café');
+  }
+
+  /** Fin de la pause café : on l'efface, et la demande reprend sa séance (--resume) là où elle s'était arrêtée. */
+  private async liftPause(p: Pause, reason: string): Promise<boolean> {
+    if (this.pauseTimer) { clearTimeout(this.pauseTimer); this.pauseTimer = null; }
     try {
       if (this.current?.mission.id !== p.missionId) await this.reopen(p.missionId);
       this.state.pause = undefined;
       this.save();
       this.broadcast({ t: 'pause', pause: null });
       const cur = this.current;
-      if (cur) this.record(cur, { k: 'state', who: 'chef', state: 'working', reason: 'Reprise après la pause café' });
+      if (cur) this.record(cur, { k: 'state', who: 'chef', state: 'working', reason });
       this.notify('pause', `Fin de la pause café : l’équipe reprend « ${cur?.mission.title ?? ''} ».`);
       this.say(p.text, { auto: true });
+      return true;
     } catch (e) {
       const cur = this.current;
       if (cur) this.record(cur, { k: 'error', message: `La pause café est finie, mais je n’ai pas pu reprendre : ${e instanceof Error ? e.message : String(e)}` });
       this.state.pause = undefined;
       this.save();
       this.broadcast({ t: 'pause', pause: null });
+      return false;
     }
   }
 
@@ -460,35 +527,130 @@ export class Bureau {
     const firstText = (log.find((x) => x.ev.k === 'start')?.ev as { text?: string } | undefined)?.text ?? '';
     const requestId = m.requestId ?? /^\[Demande (D-\d+)\]/.exec(firstText)?.[1] ?? '';
     const brief = proj ? await this.projectBrief(proj, m, m.branch ?? '', requestId, null).catch(() => undefined) : undefined;
+    // la taille réelle de la séance (une ancienne mission ne l'a pas notée)
+    const file = this.sessionFile(m.sessionId);
+    const usage = file ? await sessionUsage(file) : null;
+    if (usage && usage.tokens > (m.contextTokens ?? 0)) m.contextTokens = usage.tokens;
     const cur = newCurrent(m, { log, names, lastChefText: m.final ?? '', quotaBase: this.weekUsed(), brief });
     this.current = cur;
     this.watch(cur);
     this.broadcast({ t: 'mission', mission: m });
   }
 
-  /** La séance Claude Code existe-t-elle encore ? (Claude Code range ses séances dans ~/.claude/projects/<dossier>/<séance>.jsonl) */
-  sessionResumable(sessionId?: string): boolean {
-    if (!sessionId || !/^[\w-]+$/.test(sessionId)) return false;
+  /** Le fichier de la séance Claude Code (Claude Code range ses séances dans ~/.claude/projects/<dossier>/<séance>.jsonl), ou null. */
+  private sessionFile(sessionId?: string): string | null {
+    if (!sessionId || !/^[\w-]+$/.test(sessionId)) return null;
     const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
-    try { return readdirSync(root).some((d) => existsSync(path.join(root, d, `${sessionId}.jsonl`))); } catch { return false; }
+    try {
+      const d = readdirSync(root).find((x) => existsSync(path.join(root, x, `${sessionId}.jsonl`)));
+      return d ? path.join(root, d, `${sessionId}.jsonl`) : null;
+    } catch { return null; }
+  }
+
+  /** La séance Claude Code existe-t-elle encore ? */
+  sessionResumable(sessionId?: string): boolean { return !!this.sessionFile(sessionId); }
+
+  /**
+   * Reprendre cette séance renverrait combien de jetons ? 0 si c'est raisonnable. La taille vient du dernier échange de Max
+   * (fichier de la séance, sinon ce que le bureau a noté), l'âge du cache de la dernière activité.
+   */
+  async resumeCost(m: MissionInfo): Promise<number> {
+    const file = this.sessionFile(m.sessionId);
+    const u = file ? await sessionUsage(file) : null;
+    const tokens = Math.max(u?.tokens ?? 0, m.contextTokens ?? 0);
+    const lastAt = Math.max(u?.lastAt ?? 0, m.lastActiveAt ?? 0, m.endedAt ?? 0);
+    return resumeRisky(tokens, lastAt, Date.now()) ? tokens : 0;
+  }
+
+  /** Le message gardé pendant l'avertissement « Reprendre cette séance va renvoyer environ N jetons ». */
+  private pendingResume: PendingResume | null = null;
+  hasPendingResume() { return !!this.pendingResume; }
+
+  /** L'avertissement : une fenêtre dans le bureau, et la phrase pour Telegram. */
+  private warnResume(m: MissionInfo, tokens: number, text: string, via: 'ui' | 'telegram'): string {
+    this.pendingResume = { missionId: m.id, text, via };
+    this.broadcast({ t: 'resume_warn', warn: { missionId: m.id, title: m.title, tokens, ...(text ? { text } : {}) } });
+    return `⚠️ Reprendre « ${m.title} » va renvoyer environ ${kTokens(tokens)} jetons (la séance est longue). Réponds « résumé » (conseillé : une nouvelle demande part d’un résumé de 30 lignes) ou « reprendre » (reprendre quand même).`;
   }
 
   /**
    * « Reprendre » : la mission revient sur le bureau avec sa séance, et ton prochain message la continue.
    * Si sa séance n'existe plus, le bureau le dit et propose une nouvelle demande avec son contexte (renvoie false).
    */
-  async resume(missionId: string): Promise<boolean> {
+  async resume(missionId: string, opts: { check?: boolean; force?: boolean } = {}): Promise<boolean> {
     const m = this.mission(missionId);
     if (!m) throw new Error('Mission introuvable.');
-    if (this.current?.mission.id === missionId) { this.broadcast(this.hello()); return true; }
+    if (this.current?.mission.id === missionId) {
+      if (opts.force) this.current.resumeOk = true;
+      this.broadcast(this.hello());
+      return true;
+    }
     if (this.current?.mission.status === 'working') throw new Error('L’équipe est déjà sur une demande : attends qu’elle la rende, ou arrête-la.');
     if (!this.sessionResumable(m.sessionId)) {
       this.broadcast({ t: 'resume_failed', missionId: m.id, title: m.title, reason: m.sessionId ? 'Claude Code a effacé cette séance (trop ancienne ou introuvable).' : 'Cette mission n’a pas de séance enregistrée.' });
       return false;
     }
+    // le bouton « Reprendre » : une longue séance demande d'abord ton accord
+    if (opts.check && !opts.force) {
+      const tokens = await this.resumeCost(m);
+      if (tokens) { this.warnResume(m, tokens, '', 'ui'); return false; }
+    }
     await this.reopen(missionId);
+    if (opts.force && this.current) this.current.resumeOk = true;
     this.broadcast(this.hello());
     return true;
+  }
+
+  /**
+   * Ta réponse à l'avertissement : « Reprendre quand même » (la séance reprend, avec le message gardé), ou
+   * « Nouvelle demande avec un résumé » (par défaut) : Max écrit un résumé de 30 lignes et la nouvelle demande part de là.
+   */
+  async resumeChoice(choice: 'summary' | 'force', missionId?: string): Promise<string> {
+    const p = this.pendingResume?.missionId === missionId || !missionId ? this.pendingResume : null;
+    this.pendingResume = null;
+    const m = this.mission(p?.missionId ?? missionId ?? '');
+    if (!m) return 'Il n’y a plus rien à reprendre.';
+    const text = p?.text ?? '';
+    if (choice === 'force') {
+      if (!(await this.resume(m.id, { force: true }))) return `Je ne peux plus reprendre « ${m.title} » (séance effacée).`;
+      if (text) this.say(text, { force: true });
+      return text ? `Transmis à Max ✅ (« ${m.title} » reprend)` : `« ${m.title} » est rouverte : écris à Max.`;
+    }
+    await this.startFromSummary(m, text);
+    return `Nouvelle demande lancée : Max écrit d’abord un résumé de « ${m.title} », puis repart de là.`;
+  }
+
+  /** Une nouvelle demande qui part d'un résumé de l'ancienne (au lieu de renvoyer toute sa séance au modèle). */
+  private async startFromSummary(m: MissionInfo, text: string) {
+    if (this.current?.mission.status === 'working') throw new Error('L’équipe est déjà sur une demande : attends qu’elle la rende, ou arrête-la.');
+    const digest = await this.digest(m);
+    const next = text ? `répondre à ce message de ton patron : « ${text} »` : 'reprendre là où l’équipe s’était arrêtée';
+    const prompt = `Cette demande prend la suite de « ${m.title} », dont la séance était trop longue pour être reprise. Étape 1 : lis interne/ancienne-seance.md (dans le dossier de cette demande) et le rapport de la demande précédente, puis écris resume.md dans le dossier de cette demande : 30 lignes au plus (le but, ce qui est fait, ce qui reste, les décisions prises, les fichiers clés). Ne relis aucune capture d’écran pour ça. Étape 2 : en partant de ce résumé, ${next}.`;
+    await this.start(prompt, { projectId: m.projectId, contextFrom: m.id, digest, title: `Suite de « ${m.title.replace(/…$/, '')} »` });
+  }
+
+  /** Ce que le bureau a enregistré d'une demande, en court : de quoi écrire un résumé sans relire la séance. */
+  private async digest(m: MissionInfo): Promise<string> {
+    const raw = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
+    const out: string[] = [`# Ancienne séance : ${m.title}`, '', `Demande d’origine : ${m.prompt.replace(/\s+/g, ' ').slice(0, 1500)}`, ''];
+    const flat = (t: string, n: number) => t.replace(/\s+/g, ' ').trim().slice(0, n);
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      let l: Logged;
+      try { l = JSON.parse(line) as Logged; } catch { continue; }
+      const ev = l.ev;
+      if (ev.k === 'start') out.push(`- Ton patron : ${flat(ev.text, 600)}`);
+      else if (ev.k === 'say' && ev.who === 'chef') out.push(`- Max : ${flat(ev.text, 500)}`);
+      else if (ev.k === 'hire') out.push(`- Agent ${ev.name} (${ev.type}) : ${flat(ev.task, 80)}`);
+      else if (ev.k === 'report') out.push(`  Rapport : ${flat(ev.text, 400)}`);
+      else if (ev.k === 'end') out.push(`- Fin (${ev.ok ? 'terminée' : 'arrêtée'}).`);
+    }
+    if (m.files.length) out.push('', `Fichiers rendus : ${m.files.map((f) => f.path).slice(0, 60).join(', ')}`);
+    if (m.branch) out.push(`Branche : ${m.branch}`);
+    if (m.final) out.push('', `Dernier message de Max : ${flat(m.final, 2000)}`);
+    // les débuts et la fin comptent le plus : on coupe au milieu si c'est trop long
+    const all = out.join('\n');
+    return all.length > 24000 ? `${all.slice(0, 8000)}\n\n[…]\n\n${all.slice(-16000)}` : all;
   }
 
   /**
@@ -499,13 +661,20 @@ export class Bureau {
     const cur = this.current;
     const target = (isAnswer && this.state.askedBy && this.mission(this.state.askedBy)) || cur?.mission || (this.state.askedBy ? this.mission(this.state.askedBy) : null);
     if (!target) return 'Aucune demande à qui répondre : écris /demande &lt;projet&gt; &lt;texte&gt;.';
-    if (cur?.mission.id === target.id) { this.say(text); return 'Transmis à Max ✅'; }
+    if (cur?.mission.id === target.id) {
+      const r = this.say(text, { via: 'telegram' });
+      return typeof r === 'string' ? r : 'Transmis à Max ✅';
+    }
     if (cur?.mission.status === 'working') {
       (this.state.replies ??= []).push({ missionId: target.id, text });
       this.save();
       return `L’équipe finit « ${cur.mission.title} » : ta réponse ira à « ${target.title} » juste après.`;
     }
+    // une longue séance : on demande sur Telegram avant de la reprendre
+    const tokens = await this.resumeCost(target);
+    if (tokens && this.sessionResumable(target.sessionId)) return this.warnResume(target, tokens, text, 'telegram');
     if (!(await this.resume(target.id))) return `Je ne peux plus reprendre « ${target.title} » (séance effacée). Ouvre le bureau pour lancer une nouvelle demande avec son contexte.`;
+    if (this.current) this.current.resumeOk = true;
     this.say(text);
     return `Transmis à Max ✅ (« ${target.title} » reprend)`;
   }
@@ -517,7 +686,10 @@ export class Bureau {
     if (r) {
       this.save();
       try {
-        if (await this.resume(r.missionId)) { this.say(r.text); return; }
+        const target = this.mission(r.missionId);
+        const tokens = target ? await this.resumeCost(target) : 0;
+        if (target && tokens && this.sessionResumable(target.sessionId)) { this.notify('question', this.warnResume(target, tokens, r.text, 'telegram')); return; }
+        if (await this.resume(r.missionId)) { if (this.current) this.current.resumeOk = true; this.say(r.text); return; }
       } catch (e) { console.error('  ⚠  Réponse gardée :', e instanceof Error ? e.message : e); }
     }
     await this.chainNext(cur).catch((e) => console.error('  ⚠  Enchaînement :', e instanceof Error ? e.message : e));
@@ -555,7 +727,7 @@ export class Bureau {
   private mission(id: string) { return this.state.missions.find((m) => m.id === id) ?? null; }
 
   // ── Une nouvelle mission ──
-  async start(prompt: string, opts: { bypass?: boolean; projectId?: string; contextFrom?: string; requestId?: string } = {}) {
+  async start(prompt: string, opts: { bypass?: boolean; projectId?: string; contextFrom?: string; requestId?: string; digest?: string; title?: string } = {}) {
     const text = prompt.trim();
     const bypass = opts.bypass === true && this.settings.guard.allowBypass;
     if (!text) throw new Error('Dis à Max ce que tu veux.');
@@ -577,7 +749,7 @@ export class Bureau {
     if (this.current) this.close();
 
     const now = new Date();
-    const title = titleOf(text);
+    const title = opts.title ? titleOf(opts.title) : titleOf(text);
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}h${pad(now.getMinutes())}`;
     // dans un projet : le dossier de la demande est rangé avec la mémoire du projet (Projets/<projet>/demandes/<n°-titre>/)
     if (proj && !existsSync(proj.path)) throw new Error(`Le dossier du projet ${proj.name} est introuvable.`);
@@ -587,6 +759,11 @@ export class Bureau {
     let folder = path.join(parent, cleanName(base).slice(0, 90));
     for (let n = 2; existsSync(folder); n++) folder = path.join(parent, cleanName(`${base} ${n}`).slice(0, 90));
     await mkdir(folder, { recursive: true });
+    // « Nouvelle demande avec un résumé » : ce que le bureau a gardé de l'ancienne séance, pour écrire le résumé
+    if (opts.digest) {
+      await mkdir(path.join(folder, 'interne'), { recursive: true });
+      await writeFile(path.join(folder, 'interne', 'ancienne-seance.md'), opts.digest);
+    }
 
     const mission: MissionInfo = {
       id: 'm' + Date.now().toString(36), title, prompt: text, folder, createdAt: Date.now(), workMs: 0,
@@ -611,8 +788,12 @@ export class Bureau {
     this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}` : `${context}${text}`);
   }
 
-  /** Parler à Max : la mission, puis les retouches. S'il s'était endormi, il reprend sa séance. */
-  say(text: string, opts: { auto?: boolean } = {}) {
+  /**
+   * Parler à Max : la mission, puis les retouches. S'il s'était endormi, il reprend sa séance.
+   * Une longue séance à reprendre (mission finie) : le message est gardé et le bureau demande d'abord ; on renvoie alors
+   * la phrase de l'avertissement (pour Telegram).
+   */
+  say(text: string, opts: { auto?: boolean; force?: boolean; via?: 'ui' | 'telegram' } = {}): string | void {
     const cur = this.current;
     if (!cur) throw new Error('Lance d’abord une mission.');
     const clean = text.trim();
@@ -628,7 +809,27 @@ export class Bureau {
       this.record(cur, { k: 'error', message: `${blocked.message} Je garde ton message et je le lui transmettrai à la reprise.` });
       return;
     }
+    // reprendre une longue séance (ou une séance dont le cache a expiré) : on demande d'abord
+    if (!opts.auto && !opts.force && !cur.resumeOk && cur.mission.status !== 'working' && cur.mission.sessionId) {
+      const m = cur.mission;
+      // la taille vient du dernier échange (notée à chaque tour, et relue dans la séance à la réouverture)
+      const f = this.sessionFile(m.sessionId);
+      let fileAt = 0;
+      try { if (f) fileAt = statSync(f).mtimeMs; } catch { /* séance introuvable : la reprise le dira */ }
+      const tokens = m.contextTokens ?? 0;
+      if (resumeRisky(tokens, Math.max(fileAt, m.lastActiveAt ?? 0, m.endedAt ?? 0), Date.now())) return this.warnResume(m, tokens, clean, opts.via ?? 'ui');
+    }
+    cur.resumeOk = false;
     if (cur.mission.projectId && !this.locks.acquire(cur.mission.projectId, cur.mission.id)) throw new Error('Une autre demande travaille déjà sur ce projet.');
+    // la branche automatique avait été supprimée (aucun commit) : la demande reprend, on la recrée depuis la base
+    if (cur.mission.branchGone && cur.brief && cur.mission.branch) {
+      const proj = this.project(cur.mission.projectId ?? '');
+      try {
+        if (proj) execFileSync('git', ['switch', '--no-track', '-c', cur.mission.branch, proj.base], { cwd: proj.path, stdio: 'pipe', timeout: 20000 });
+        cur.mission.branchGone = false;
+        this.record(cur, { k: 'note', who: 'chef', text: `Branche ${cur.mission.branch} recréée depuis ${proj?.base ?? 'la base'}.`, level: 'info' });
+      } catch { this.record(cur, { k: 'note', who: 'chef', text: `Je n’ai pas pu recréer la branche ${cur.mission.branch} : Max la recréera.`, level: 'warn' }); }
+    }
     let l = cur.live;
     if (!l || !l.proc.alive) l = this.spawn(cur);
     if (cur.idleTimer) { clearTimeout(cur.idleTimer); cur.idleTimer = null; }
@@ -644,7 +845,9 @@ export class Bureau {
       this.broadcast({ t: 'mission', mission: cur.mission });
     }
     this.record(cur, { k: 'start', text: clean });
-    l.proc.send(clean);
+    // les messages du bureau gardés pour Max (l'accès du projet a changé…)
+    const notes = cur.notices.splice(0);
+    l.proc.send(notes.length ? `${notes.map((n) => `[Message du bureau] ${n}`).join('\n')}\n\n${clean}` : clean);
   }
 
   private spawn(cur: Current, opts: { fresh?: boolean } = {}): Live {
@@ -717,6 +920,9 @@ export class Bureau {
 
   private onResult(cur: Current, r: TurnResult) {
     const l = cur.live;
+    // la taille de la séance et sa dernière activité : pour prévenir avant une reprise coûteuse
+    if (l?.norm.contextTokens) cur.mission.contextTokens = l.norm.contextTokens;
+    cur.mission.lastActiveAt = Date.now();
     // des membres de l'équipe travaillent encore : Max reprendra la main quand ils auront rendu leur travail
     if (l && l.norm.present.size > 0 && r.ok && !cur.stopAsked) return;
     if (!r.ok && !cur.stopAsked && cur.mission.status === 'working') {
@@ -804,6 +1010,9 @@ export class Bureau {
       this.state.askedBy = m.id;
       this.notify('question', `Max (${m.title}) :\n${(m.final ?? '').slice(0, 3000)}`);
     } else if (!stopped) this.notify(ok ? 'done' : 'crash', ok ? `Demande terminée : ${m.title}` : `La demande « ${m.title} » s’est mal terminée.`);
+    // la branche créée par le bureau et restée sans commit : supprimée en local (sauf si Max attend une réponse, ou en pause café)
+    const waiting = cur.budgetAsked || (ok && waitsForAnswer(m.final ?? ''));
+    if (m.branchAuto && m.branch && !m.branchGone && !waiting && this.state.pause?.missionId !== m.id) void this.dropBranch(cur);
     this.broadcast({ t: 'mission', mission: m });
     this.save();
     // l'équipe est libre : une réponse gardée, ou la demande suivante du carnet
@@ -814,6 +1023,18 @@ export class Bureau {
       if (this.current === cur && cur.mission.status !== 'working' && cur.live) { cur.live.stopping = true; cur.live.proc.stop(); }
     }, IDLE_STOP_MS);
     cur.idleTimer.unref();
+  }
+
+  /** Supprime la branche automatique de la demande si elle n'a aucun commit (elle sera recréée si la demande reprend). */
+  private async dropBranch(cur: Current) {
+    const m = cur.mission;
+    const proj = m.projectId ? this.project(m.projectId) : null;
+    if (!proj || !m.branch || proj.access === 'read') return;
+    const r = await dropEmptyBranch(proj.path, proj.base, m.branch).catch(() => 'error' as const);
+    if (r !== 'deleted') return;
+    m.branchGone = true;
+    this.record(cur, { k: 'note', who: 'chef', text: `Branche ${m.branch} supprimée en local : elle n’avait aucun commit.`, level: 'info' });
+    this.save();
   }
 
   private onExit(cur: Current, proc: ClaudeProcess, code: number | null, signal: string | null, stderr: string) {
@@ -1034,7 +1255,10 @@ export class Bureau {
     let why: string | null = null;
     if (tool === 'Bash') {
       const cmd = String(input.command ?? '');
-      if (pole === 'relecture') { why = checkReviewBash(cmd); if (why) why = withHint(why, 'review'); }
+      // « Lecture seule » : relu à chaque appel (l'accès peut changer pendant la demande)
+      why = this.projectReadOnlyBash(cur, cmd, typeof p.cwd === 'string' ? p.cwd : '');
+      if (why) why = withHint(why, 'shell');
+      if (!why && pole === 'relecture') { why = checkReviewBash(cmd); if (why) why = withHint(why, 'review'); }
       const git = why ? null : await this.projectBash(cur, cmd);
       if (git?.why) why = withHint(git.why, 'git');
       if (!why) {
@@ -1197,9 +1421,10 @@ export class Bureau {
     const waiting = (id: string) => l.norm.pendingRequests().length > 0 && (id === 'chef' || cur.states.get(id) === 'waiting') || cur.states.get(id) === 'queued' || asking(id);
     const ids = ['chef', ...l.norm.present];
     for (const id of ids) {
-      // Max attend son équipe : ce n'est pas un blocage tant qu'un agent travaille
+      // Max attend son équipe : ce n'est pas un blocage tant qu'un agent travaille, et son délai ne compte
+      // qu'à partir de la dernière activité de toute la demande (un rapport rendu compris)
       if (id === 'chef' && l.norm.present.size > 0) continue;
-      const last = Math.max(l.norm.lastSeen.get(id) ?? 0, cur.busySince ?? 0);
+      const last = id === 'chef' ? chefLastActivity(l.norm.lastSeen, cur.busySince) : Math.max(l.norm.lastSeen.get(id) ?? 0, cur.busySince ?? 0);
       const min = blockedFor(now, last, delay, waiting(id));
       if (!min || cur.states.get(id) === 'blocked') continue;
       cur.states.set(id, 'blocked');
@@ -1266,7 +1491,14 @@ export class Bureau {
   private projectWrite(cur: Current, file: string): string | null {
     const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
     if (!proj || proj.access !== 'read' || !file) return null;
-    return checkReadOnlyWrite(file, proj.path);
+    return checkReadOnlyWrite(file, proj.path, [cur.mission.folder]);
+  }
+
+  /** En « Lecture seule », une commande qui écrirait dans le dossier du projet est refusée. */
+  private projectReadOnlyBash(cur: Current, cmd: string, cwd: string): string | null {
+    const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
+    if (!proj || proj.access !== 'read') return null;
+    return checkReadOnlyBash(cmd, { repo: proj.path, cwd: cwd && path.isAbsolute(cwd) ? cwd : proj.path, writable: [cur.mission.folder], home: os.homedir() });
   }
 
   private async gitContext(cur: Current, proj: ProjectInfo, push = false): Promise<GitContext> {
@@ -1339,11 +1571,51 @@ export class Bureau {
   }
 
   async updateProject(id: string, patch: Partial<ProjectInfo>) {
-    const p = this.project(id);
-    if (!p) throw new Error('Ce projet n’existe plus.');
-    // l'interrupteur « Enchaîner les demandes » se change à tout moment
-    if (Object.keys(patch).length === 1 && typeof patch.chain === 'boolean') { p.chain = patch.chain; this.save(); await this.sendProjects(); return; }
-    if (this.locks.holder(id) && this.current?.mission.status === 'working') throw new Error('Une demande travaille sur ce projet : attends qu’elle soit finie pour changer ses réglages.');
+    const p0 = this.project(id);
+    if (!p0) throw new Error('Ce projet n’existe plus.');
+    // on prépare la nouvelle fiche à part : pendant une demande, seuls l'accès et « Enchaîner les demandes » changent
+    const p: ProjectInfo = JSON.parse(JSON.stringify(p0));
+    const oldAccess = p0.access;
+    this.applyProjectPatch(p, patch);
+    if (this.locks.holder(id) && this.current?.mission.status === 'working') {
+      const strip = (x: ProjectInfo) => JSON.stringify({ ...x, access: '', chain: undefined });
+      if (strip(p) !== strip(p0)) throw new Error('Une demande travaille sur ce projet : attends qu’elle soit finie pour changer ses réglages (l’accès, lui, se change à tout moment).');
+    }
+    Object.assign(p0, p);
+    this.save();
+    if (p0.access !== oldAccess) await this.accessChanged(p0, oldAccess);
+    await this.sendProjects();
+  }
+
+  /** L'accès d'un projet a changé : la demande en cours le suit tout de suite, et Max en est informé. */
+  private async accessChanged(p: ProjectInfo, from: ProjectInfo['access']) {
+    const cur = this.current;
+    if (!cur || cur.mission.projectId !== p.id) return;
+    const m = cur.mission;
+    // on passe de « Lecture seule » au code : il faut une branche de travail
+    if (from === 'read' && !m.branch && (await git(p.path, ['rev-parse', '--is-inside-work-tree'])).out === 'true') {
+      m.branch = branchFromRequest(m.prompt, p.forbidden, p.base) ?? `bureau/${(m.requestId ?? 'd').toLowerCase()}-${slug(m.title)}`;
+      m.branchAuto = !branchFromRequest(m.prompt, p.forbidden, p.base);
+      if (cur.mission.status !== 'working') {
+        const prep = await prepareBranch(p.path, p.base, m.branch, !!(await dirtyTree(p.path)));
+        this.record(cur, { k: 'note', who: 'chef', text: prep.note, level: prep.ok ? 'info' : 'warn' });
+      }
+    }
+    if (cur.brief) { cur.brief.access = p.access; cur.brief.branch = m.branch ?? ''; }
+    const label = p.access === 'read' ? 'Lecture seule' : p.access === 'branch' ? 'Code sur branche' : 'Code + push';
+    const rule = p.access === 'read'
+      ? 'plus aucune écriture dans le dossier du projet (ni Write, ni Edit, ni redirection, ni git add ou commit) : seuls les fichiers du dossier de la demande se modifient.'
+      : p.access === 'branch' ? `l’équipe peut modifier le code sur la branche ${m.branch ?? ''}${cur.mission.status === 'working' && from === 'read' ? ` (crée-la si besoin : git switch -c ${m.branch} ${p.base})` : ''} et commiter en local, sans push.`
+        : `l’équipe peut modifier le code sur la branche ${m.branch ?? ''}${cur.mission.status === 'working' && from === 'read' ? ` (crée-la si besoin : git switch -c ${m.branch} ${p.base})` : ''}, commiter et pousser cette branche.`;
+    const text = `Ton patron vient de changer l’accès au projet ${p.name} : « ${label} ». À partir de maintenant, ${rule} Préviens les agents en cours.`;
+    this.record(cur, { k: 'note', who: 'chef', text: `Accès du projet changé : ${label}.`, level: 'warn' });
+    if (cur.mission.status === 'working' && cur.live?.proc.alive) cur.live.proc.send(`[Message du bureau] ${text}`);
+    else cur.notices.push(text);
+    this.save();
+  }
+
+  /** Les champs d'une fiche de projet, vérifiés un par un (ce qui est invalide est ignoré). */
+  private applyProjectPatch(p: ProjectInfo, patch: Partial<ProjectInfo>) {
     const str = (v: unknown, n = 200) => (typeof v === 'string' ? v.trim().slice(0, n) : null);
     const name = str(patch.name, 60); if (name) p.name = name;
     if (typeof patch.path === 'string' && patch.path.trim()) {
@@ -1358,8 +1630,6 @@ export class Bureau {
     if (Array.isArray(patch.readFirst)) p.readFirst = patch.readFirst.map((x) => String(x).trim().slice(0, 200)).filter((x) => x && !x.includes('..') && !path.isAbsolute(x)).slice(0, 20);
     if (typeof patch.chain === 'boolean') p.chain = patch.chain;
     if (typeof patch.backlogFile === 'string') { const f = patch.backlogFile.trim(); if (!f.includes('..') && !path.isAbsolute(f)) p.backlogFile = f.slice(0, 200); }
-    this.save();
-    await this.sendProjects();
   }
 
   async removeProject(id: string) {
@@ -1455,8 +1725,11 @@ export class Bureau {
     const known = parseBacklog(ownRaw)?.some((r) => r.id === requestId);
     if (!f.external) await writeFile(own.abs, known ? setRow(ownRaw, requestId, { state: 'En cours', wait: '—' }) : addRow(ownRaw, { id: requestId, title: m.title, step: 'Questions', state: 'En cours', wait: '—' }));
     const isGit = (await git(p.path, ['rev-parse', '--is-inside-work-tree'])).out === 'true';
-    const branch = isGit && p.access !== 'read' ? `bureau/${requestId.toLowerCase()}-${slug(m.title)}` : '';
+    // le nom de branche donné dans la demande (s'il n'est pas interdit), sinon le nom automatique
+    const asked = branchFromRequest(m.prompt, p.forbidden, p.base);
+    const branch = isGit && p.access !== 'read' ? asked ?? `bureau/${requestId.toLowerCase()}-${slug(m.title)}` : '';
     m.branch = branch || undefined;
+    if (branch && !asked) m.branchAuto = true;
     let dirty: string | null = null;
     if (isGit) {
       dirty = await dirtyTree(p.path);

@@ -50,6 +50,13 @@ export interface MissionInfo {
   requestId?: string;
   /** « Nouvelle demande avec le contexte » : la demande dont elle reprend le contexte */
   contextFrom?: string;
+  /** la branche a été nommée par le bureau (bureau/d-xxx-…) et non par la demande */
+  branchAuto?: boolean;
+  /** la branche automatique, restée sans commit, a été supprimée en local (recréée si la demande reprend) */
+  branchGone?: boolean;
+  /** la taille de la séance de Max (jetons de contexte du dernier échange) et l'heure de sa dernière activité */
+  contextTokens?: number;
+  lastActiveAt?: number;
 }
 
 /**
@@ -206,6 +213,12 @@ export interface CarnetInfo {
 /** La pause café en cours : quelle demande, et quand elle reprend (ms). */
 export interface PauseInfo { missionId: string; resumeAt: number }
 
+/** « Actualiser » : une mesure est en cours, et le bouton se réactive à « until » (ms). */
+export interface RefreshInfo { busy: boolean; until: number }
+
+/** Reprendre cette séance renverrait beaucoup de jetons : le bureau demande d'abord (texte = le message gardé). */
+export interface ResumeWarn { missionId: string; title: string; tokens: number; text?: string }
+
 /** Telegram : relié ou pas (le jeton et le chat ne quittent jamais le serveur). */
 export interface TelegramStatus { linked: boolean; step: 'none' | 'token' | 'start' | 'test' | 'linked'; botName?: string; error?: string }
 
@@ -247,12 +260,18 @@ export type ClientMsg =
   | { t: 'tg_test' }
   | { t: 'tg_unlink' }
   /** relancer un agent planté (bouton « Relancer » de sa fiche) */
-  | { t: 'relaunch'; who: string };
+  | { t: 'relaunch'; who: string }
+  /** « Actualiser » : mesurer tout de suite la consommation réelle (et lever la pause si on est sous le plafond) */
+  | { t: 'refresh_quota' }
+  /** la réponse à l'avertissement avant une reprise coûteuse */
+  | { t: 'resume_choice'; missionId: string; choice: 'summary' | 'force' };
 
 // ── Serveur → navigateur ──
 export type ServerMsg =
-  | { t: 'hello'; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[] }
+  | { t: 'hello'; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
   | { t: 'pause'; pause: PauseInfo | null }
+  | { t: 'refresh'; refresh: RefreshInfo }
+  | { t: 'resume_warn'; warn: ResumeWarn }
   | { t: 'mission'; mission: MissionInfo }
   | { t: 'ev'; missionId: string; at: number; ev: OfficeEvent }
   | { t: 'closed'; missionId: string }

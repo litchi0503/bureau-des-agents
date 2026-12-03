@@ -11,6 +11,7 @@ import { applySound } from '../audio/sound.ts';
 import { sfx } from '../audio/sfx.ts';
 import { savePref, useOffice } from '../state/store.ts';
 import { tilde } from './format.ts';
+import { RefreshButton } from './Refresh.tsx';
 
 type Tab = 'team' | 'guard' | 'follow' | 'show';
 const TABS: [Tab, string][] = [['team', 'Équipe'], ['guard', 'Garde-fou'], ['follow', 'Suivi'], ['show', 'Spectacle']];
@@ -148,6 +149,10 @@ function GuardTab({ draft, setDraft }: TabProps) {
         <Gauge title="Fenêtre de 5 h" used={quota ? fresh(quota.resetsAt, quota.fiveHour) : undefined} cap={g.max5h} foot={<>Plafond {g.max5h} % · reset à {hhmm(quota?.resetsAt)}</>} />
         <Gauge title="Semaine" used={quota ? fresh(quota.sevenDayResetsAt, quota.sevenDay) : undefined} cap={g.maxWeek}
           foot={<>Plafond {g.maxWeek} % · reset {dayHhmm(quota?.sevenDayResetsAt)}{models.map(([m, v]) => ` · ${m[0].toUpperCase() + m.slice(1)} : ${Math.round(v.used * 100)} % de sa limite`).join('')}</>} />
+      </div>
+      <div className="gauge-refresh">
+        <RefreshButton label="Actualiser" />
+        <span className="small muted">Après un reset de ton abonnement : mesure tout de suite, et reprend après la pause café si tu es sous le plafond.</span>
       </div>
       {!quota && <p className="small muted">Pas encore mesuré : le bureau lit ces chiffres dans Claude Code dès son lancement.</p>}
       <h4 className="set-sec">Plafonds</h4>

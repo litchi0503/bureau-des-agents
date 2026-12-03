@@ -191,6 +191,9 @@ button:disabled { cursor: default; opacity: 0.45; }
 .ask-actions { display: flex; gap: 0.4em; margin-top: 0.3em; }
 .ask-actions button { font: 700 0.9em var(--pixel); padding: 0.15em 0.7em; border: 2px solid #15121d; border-radius: 3px; background: #fff; }
 .ask-actions .yes { background: var(--orange); color: #15121d; }
+.ask-actions button:disabled { opacity: 0.6; cursor: wait; }
+.bubble.pause { pointer-events: auto; }
+.gauge-refresh { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .ask-more { font-size: 0.78em; color: #8a5a3e; }
 .tag {
   font: 500 0.86em/1 var(--pixel);

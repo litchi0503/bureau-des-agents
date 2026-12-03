@@ -1,7 +1,7 @@
 // Les interdits que le serveur fait respecter (hook PreToolUse) : git, Relecture, lecture seule.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkGit, checkReadOnlyWrite, checkReviewBash, checkReviewWrite, commands, isMergeToBase, type GitContext } from '../server/policy.ts';
+import { checkGit, checkReadOnlyBash, checkReadOnlyWrite, checkReviewBash, checkReviewWrite, commands, isMergeToBase, type GitContext } from '../server/policy.ts';
 
 const ctx: GitContext = { access: 'push', base: 'dev', work: 'bureau/d-001', forbidden: ['main'], current: 'bureau/d-001' };
 const refused = (cmd: string, c: Partial<GitContext> = {}) => assert.ok(checkGit(cmd, { ...ctx, ...c }), `aurait dû être refusé : ${cmd}`);
@@ -98,4 +98,33 @@ test('lecture seule : rien dans le dépôt', () => {
   assert.ok(checkReadOnlyWrite('src/a.ts', '/repo'));
   assert.equal(checkReadOnlyWrite('/missions/m1/plan.md', '/repo'), null);
   assert.equal(checkReadOnlyWrite('/repo2/a.md', '/repo'), null);
+});
+
+test('Lecture seule : aucune écriture dans le dossier du projet, seul le dossier de la demande reste en écriture', () => {
+  const ro = { repo: '/p/erp', cwd: '/p/erp', writable: ['/b/Projets/erp/demandes/D-001 · x'], home: '/home/u' };
+  const no = (cmd: string) => assert.ok(checkReadOnlyBash(cmd, ro), `aurait dû être refusé : ${cmd}`);
+  const ok = (cmd: string) => assert.equal(checkReadOnlyBash(cmd, ro), null, cmd);
+  no('echo x > src/a.ts');
+  no('cat a >> README.md');
+  no('git add -A');
+  no('git commit -m "x"');
+  no('git checkout -b test');
+  no('git stash');
+  no('cp /tmp/a src/b.ts');
+  no('rm src/old.ts');
+  no('touch nouveau.txt');
+  no('sed -i s/a/b/ src/a.ts');
+  no('npm install lodash');
+  no('mkdir dist && echo ok');
+  ok('git status && git log --oneline | head -5');
+  ok('git diff main...HEAD > "/b/Projets/erp/demandes/D-001 · x/diff.txt"');
+  ok('cp src/a.ts "/b/Projets/erp/demandes/D-001 · x/"');
+  ok('grep -rn TODO src | wc -l');
+  ok('npm test');
+  ok('ls -la 2>/dev/null');
+  // Write et Edit
+  assert.ok(checkReadOnlyWrite('/p/erp/src/a.ts', '/p/erp', ro.writable));
+  assert.equal(checkReadOnlyWrite('/b/Projets/erp/demandes/D-001 · x/plan.md', '/p/erp', ro.writable), null);
+  // le dossier de la demande rangé dans le projet lui-même reste en écriture
+  assert.equal(checkReadOnlyBash('echo x > notes/D-1/a.md', { ...ro, writable: ['/p/erp/notes/D-1'] }), null);
 });
