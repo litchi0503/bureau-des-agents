@@ -9,7 +9,7 @@ test('Équilibré par défaut, et les valeurs demandées', () => {
   assert.equal(presetOf(s.team), 'equilibre');
   assert.deepEqual(s.team.chef, { model: 'opus', effort: 'high', places: 1, fallback: 'sonnet' });
   assert.deepEqual(s.team.recherche, { model: 'sonnet', effort: 'medium', places: 2, fallback: 'haiku' });
-  assert.deepEqual(s.team.code, { model: 'fable', effort: 'xhigh', places: 1, fallback: 'opus' });
+  assert.deepEqual(s.team.code, { model: 'opus', effort: 'xhigh', places: 1, fallback: 'sonnet' });
   assert.equal(s.guard.max5h, 80);
   assert.equal(s.guard.liftDay, 6);
   assert.equal(s.follow.blockedMin, 10);
@@ -47,6 +47,8 @@ test('Réglages venus du navigateur : rien hors des bornes', () => {
 
 test('Repli quand le quota d’un modèle est plein', () => {
   const s = defaultSettings();
+  // Fable au pôle Code : seulement si tu le choisis
+  s.team.code = { model: 'fable', effort: 'xhigh', places: 1, fallback: 'opus' };
   assert.equal(poleModel(s, 'code', new Set()), 'fable');
   assert.equal(poleModel(s, 'code', new Set(['fable'])), 'opus');
   assert.equal(poleModel(s, 'code', new Set(['fable', 'opus'])), null);
@@ -69,14 +71,14 @@ test('Consignes de Max : le fixe d’abord, identique d’une demande à l’aut
   assert.match(b, /Recherche \(chercheur\) : 3 places/);
 });
 
-test('L’ancien Équilibré (Max en Fable) passe au nouveau (Max en Opus) ; une équipe personnalisée ne bouge pas', () => {
-  const old = { ...cloneTeam(PRESET_TEAMS.equilibre), chef: { model: 'fable' as const, effort: 'high' as const, places: 1, fallback: 'opus' as const } };
+test('L’ancien Équilibré (Max et Code en Fable) passe au nouveau (Opus) ; une équipe personnalisée ne bouge pas', () => {
+  const old = { ...cloneTeam(PRESET_TEAMS.equilibre), chef: { model: 'fable' as const, effort: 'high' as const, places: 1, fallback: 'opus' as const }, code: { model: 'fable' as const, effort: 'xhigh' as const, places: 1, fallback: 'opus' as const } };
   assert.deepEqual(migrateTeam(old), PRESET_TEAMS.equilibre);
   const custom = { ...old, recherche: { ...old.recherche, places: 3 } };
   assert.equal(migrateTeam(custom), custom);
-  // Fable reste au pôle Code dans Équilibré, et n'est plus chez Max
-  assert.equal(PRESET_TEAMS.equilibre.code.model, 'fable');
-  assert.notEqual(PRESET_TEAMS.equilibre.chef.model, 'fable');
+  // Équilibré : plus de Fable par défaut (Max et Code en Opus)
+  for (const p of Object.values(PRESET_TEAMS.equilibre)) assert.notEqual(p.model, 'fable');
+  assert.deepEqual(PRESET_TEAMS.equilibre.code, { model: 'opus', effort: 'xhigh', places: 1, fallback: 'sonnet' });
 });
 
 test('La règle des captures d’écran est dans les consignes de Max et de tous les pôles', () => {
