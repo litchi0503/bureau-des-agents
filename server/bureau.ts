@@ -20,13 +20,14 @@ import { checkReviewBash, checkReviewWrite } from './policy.ts';
 import { guardDecision } from './guard.ts';
 import { History } from './history.ts';
 import { openPath } from './opener.ts';
-import { branchFromRequest, dirtyTree, dropEmptyBranch, enrich, ensureCommitHook, git, listDirs, mapContext, newProject, prepareBranch, projectHome, ProjectLocks, signaturesBeforePush, slug } from './projects.ts';
+import { branchFromRequest, dirtyTree, dropEmptyBranch, enrich, ensureCommitHook, git, listDirs, mapContext, newProject, prepareBranch, projectHome, ProjectLocks, signaturesBeforePush, slug, wideReadFirst } from './projects.ts';
 import { addRow, EMPTY_BACKLOG, nextId, parseBacklog, questionCount, setRow } from './backlog.ts';
-import { classifyBash, checkReadOnlyBash, checkReadOnlyWrite, gitVerdict, isMergeToBase, withHint, type Ask, type GitContext } from './policy.ts';
+import { classifyBash, checkReadOnlyBash, checkReadOnlyWrite, gitVerdict, isMergeToBase, longOutputHint, withHint, type Ask, type GitContext } from './policy.ts';
 import type { ProjectBrief } from './team.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
 import { blockedFor, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
+import { addUsage, CONTEXT_ALERT, emptyUsage, tokensOf, totalUsage, usageLine } from '../shared/usage.ts';
 
 const RULES_FILE = 'Règlement du bureau.md';
 const HOOK_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'hook.ts');
@@ -203,7 +204,8 @@ function contextOf(m: MissionInfo, folder: string): string {
 }
 
 /** Max attend une réponse de ton patron (questions, validation) dans ce message ? */
-const waitsForAnswer = (t: string) => questionCount(t) > 0 || /À valider\s*:/i.test(t) || /\?\s*$/.test(t.trim());
+// (la ligne « Consommation : … » ajoutée par le bureau à la fin du rapport ne compte pas)
+const waitsForAnswer = (t: string) => questionCount(t) > 0 || /À valider\s*:/i.test(t) || /\?\s*$/.test(t.replace(/\n+Consommation : [^\n]*\s*$/, '').trim());
 
 const cleanName = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^\.+/, '');
 
@@ -874,7 +876,7 @@ export class Bureau {
       {
         bin: this.claude.path, cwd: cur.brief ? this.project(cur.mission.projectId ?? '')?.path ?? cur.mission.folder : cur.mission.folder,
         addDirs: addDirs.length ? addDirs : undefined, permissionMode: s.permission === 'ask' ? 'acceptEdits' : 'auto',
-        model: chefModel, effort: s.team.chef.effort, resume, tools: SESSION_TOOLS, allowedTools: ALWAYS_ALLOWED,
+        model: chefModel, effort: s.team.chef.effort, autocompact: s.compactAt, resume, tools: SESSION_TOOLS, allowedTools: ALWAYS_ALLOWED,
         agents: agentsJson(s, limited), appendSystemPrompt: chefPrompt(readRules(this.dir), s, limited, cur.brief), useApiKey: process.env.BUREAU_USE_API_KEY === '1',
         settings: this.hookSettings(), env: { BUREAU_HOOK_URL: this.hookUrl, BUREAU_HOOK_TOKEN: this.hookToken },
       },
@@ -906,6 +908,7 @@ export class Bureau {
     if (ev.k === 'say' && ev.who === 'chef') cur.lastChefText = ev.text;
     countStats(m.stats, ev);
     this.record(cur, ev);
+    if (ev.k === 'usage') this.onUsage(cur, ev);
     if (ev.k === 'leave') {
       this.releaseSlot(cur, ev.who);
       cur.states.set(ev.who, ev.ok ? 'done' : 'crashed');
@@ -916,6 +919,19 @@ export class Bureau {
       }
     }
     if (ev.k === 'hire' || ev.k === 'init') this.save();
+  }
+
+  /** Additionne un échange à la consommation de la demande ; une séance trop grosse : Max passe la main. */
+  private onUsage(cur: Current, ev: Extract<OfficeEvent, { k: 'usage' }>) {
+    const name = ev.who === 'chef' ? 'Max' : (cur.log.find((x) => x.ev.k === 'hire' && x.ev.id === ev.who)?.ev as { name?: string } | undefined)?.name ?? 'Un agent';
+    if (!addUsage((cur.mission.usage ??= emptyUsage()), ev, name)) return;
+    const k = Math.round(CONTEXT_ALERT / 1000);
+    this.record(cur, { k: 'note', who: ev.who, text: `Contexte au-delà de ${k} 000 jetons : chaque action relit tout. Max va passer la suite à un agent neuf.`, level: 'warn' });
+    const text = ev.who === 'chef'
+      ? `Ton contexte dépasse ${k} 000 jetons. Termine l’étape en cours, puis confie la suite à un nouvel agent avec un résumé de 10 lignes ; ne relis plus rien toi-même.`
+      : `L’agent ${name} a dépassé ${k} 000 jetons de contexte. Quand il a rendu son travail, ne le relance pas : confie la suite à un nouvel agent, avec un résumé de 10 lignes de ce qui est fait et de ce qui reste.`;
+    if (cur.mission.status === 'working' && cur.live?.proc.alive) cur.live.proc.send(`[Message du bureau] ${text}`);
+    else cur.notices.push(text);
   }
 
   private onResult(cur: Current, r: TurnResult) {
@@ -995,6 +1011,9 @@ export class Bureau {
     if (cur.busySince) m.workMs += now - cur.busySince;
     cur.busySince = null;
     if (text) m.final = text.slice(0, 20000);
+    // la consommation de la demande, en dernière ligne du rapport
+    const conso = usageLine(m.usage);
+    if (conso && m.final !== undefined && !m.final.includes('\nConsommation : ')) m.final = `${m.final.trimEnd()}\n\n${conso}`;
     // les demandes encore ouvertes n'ont plus d'objet
     const l = cur.live;
     if (l) for (const id of l.norm.pendingRequests()) { l.norm.forgetRequest(id); this.record(cur, { k: 'ask_done', requestId: id, allow: false, cancelled: true }); }
@@ -1253,8 +1272,17 @@ export class Bureau {
     const who = (agentType && cur.live.norm.agentOfTaskId(String(p.agent_id ?? ''))) || 'chef';
     if (tool === 'Agent' || tool === 'Task') return this.hookAgent(cur, input, String(p.tool_use_id ?? ''));
     let why: string | null = null;
+    // un rappel ajouté au contexte de l'agent, sans bloquer l'appel (une commande longue sans redirection)
+    let hint: string | null = null;
+    const withHintCtx = (r: HookReply): HookReply => {
+      if (!hint) return r;
+      const out = r.stdout ? JSON.parse(r.stdout) as Json : { hookSpecificOutput: { hookEventName: 'PreToolUse' } };
+      out.hookSpecificOutput.additionalContext = hint;
+      return { ...r, stdout: JSON.stringify(out) };
+    };
     if (tool === 'Bash') {
       const cmd = String(input.command ?? '');
+      hint = longOutputHint(cmd);
       // « Lecture seule » : relu à chaque appel (l'accès peut changer pendant la demande)
       why = this.projectReadOnlyBash(cur, cmd, typeof p.cwd === 'string' ? p.cwd : '');
       if (why) why = withHint(why, 'shell');
@@ -1269,8 +1297,8 @@ export class Bureau {
           if (asks.length) {
             const r = await this.askPermission(cur, who, cmd, asks);
             if (r === 'no') why = withHint(`Refusé par ton patron : ${asks.map((a) => a.label).join(' ; ')}.`, 'refused');
-            else return allow;
-          } else if (v.kind === 'read' || (git?.asks.length ?? 0) > 0 || v.kind === 'ask') return allow;
+            else return withHintCtx(allow);
+          } else if (v.kind === 'read' || (git?.asks.length ?? 0) > 0 || v.kind === 'ask') return withHintCtx(allow);
         }
       }
     } else {
@@ -1278,7 +1306,7 @@ export class Bureau {
       if (pole === 'relecture') why = checkReviewWrite(file);
       why ??= this.projectWrite(cur, file);
     }
-    if (!why) return pass;
+    if (!why) return withHintCtx(pass);
     this.record(cur, { k: 'note', who, text: `Refusé : ${why.split('\n')[0]}`, level: 'warn' });
     return deny(why);
   }
@@ -1627,7 +1655,14 @@ export class Bureau {
     const base = str(patch.base, 100); if (base && /^[\w./-]+$/.test(base)) p.base = base;
     if (Array.isArray(patch.forbidden)) p.forbidden = patch.forbidden.map((x) => String(x).trim()).filter((x) => /^[\w./-]+$/.test(x)).slice(0, 20);
     if (Array.isArray(patch.commands)) p.commands = patch.commands.slice(0, 12).map((c) => ({ name: String(c.name ?? '').slice(0, 30), cmd: String(c.cmd ?? '').slice(0, 300), confirmed: c.confirmed === true })).filter((c) => c.name && c.cmd);
-    if (Array.isArray(patch.readFirst)) p.readFirst = patch.readFirst.map((x) => String(x).trim().slice(0, 200)).filter((x) => x && !x.includes('..') && !path.isAbsolute(x)).slice(0, 20);
+    if (Array.isArray(patch.readFirst)) {
+      const list = patch.readFirst.map((x) => String(x).trim().slice(0, 200)).filter((x) => x && !x.includes('..') && !path.isAbsolute(x)).slice(0, 20);
+      // un dossier entier serait relu à chaque demande : seulement des fichiers
+      // (un dossier déjà dans la liste reste, signalé dans la fiche : on ne bloque pas le reste de la fiche)
+      const wide = wideReadFirst(p.path, list).filter((x) => !p.readFirst.includes(x));
+      if (wide.length) throw new Error(`« ${wide[0]} » est un dossier : ajoute seulement des fichiers précis (par exemple docs/ARCHITECTURE.md). Un dossier entier serait relu à chaque demande.`);
+      p.readFirst = list;
+    }
     if (typeof patch.chain === 'boolean') p.chain = patch.chain;
     if (typeof patch.backlogFile === 'string') { const f = patch.backlogFile.trim(); if (!f.includes('..') && !path.isAbsolute(f)) p.backlogFile = f.slice(0, 200); }
   }
@@ -1688,7 +1723,7 @@ export class Bureau {
       tests: (rows ?? []).filter((r) => /ton test/i.test(r.step) && !/termin/i.test(r.state)).length,
       toValidate: cur && cur.mission.status !== 'working' ? (/À valider\s*:\s*(.+)$/im.exec(last)?.[1] ?? '') : '',
       missions: Object.fromEntries(this.state.missions.filter((m) => m.projectId === p.id && m.requestId).sort((a, b) => a.createdAt - b.createdAt)
-        .map((m) => [m.requestId!, { missionId: m.id, working: m.status === 'working' }])),
+        .map((m) => [m.requestId!, { missionId: m.id, working: m.status === 'working', ...(m.usage ? { tokens: tokensOf(totalUsage(m.usage)) } : {}) }])),
     };
   }
 

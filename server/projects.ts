@@ -73,7 +73,16 @@ function readdirSyncSafe(d: string): string[] {
 
 /** Ce que Max lit avant chaque demande (par défaut : CLAUDE.md, README.md, docs/, s'ils existent). */
 export function detectReadFirst(dir: string): string[] {
-  return ['CLAUDE.md', 'README.md', 'docs/'].filter((f) => existsSync(path.join(dir, f)));
+  // des fichiers seulement : un dossier entier (docs/…) ferait relire des milliers de lignes à chaque demande
+  return ['CLAUDE.md', 'README.md'].filter((f) => existsSync(path.join(dir, f)));
+}
+
+/** Les entrées de « À lire avant chaque demande » qui sont des dossiers (trop larges, coûteuses). */
+export function wideReadFirst(dir: string, list: string[]): string[] {
+  return list.filter((f) => {
+    if (/[\\/]$/.test(f) || f === '.' || f === '*' || /\*\*?$/.test(f)) return true;
+    try { return statSync(path.join(dir, f)).isDirectory(); } catch { return false; }
+  });
 }
 
 /** Un backlog déjà présent dans le dépôt (Max le tiendra dans son format). */
@@ -108,6 +117,8 @@ export async function enrich(p: ProjectInfo, bureauDir: string): Promise<Project
   const out: ProjectInfo = { ...p };
   if (!existsSync(p.path)) return { ...out, isGit: false, branches: [] };
   out.isGit = (await git(p.path, ['rev-parse', '--is-inside-work-tree'])).out === 'true';
+  const wide = wideReadFirst(p.path, p.readFirst ?? []);
+  if (wide.length) out.readFirstWide = wide;
   if (out.isGit) {
     out.branches = (await git(p.path, ['branch', '--format=%(refname:short)'])).out.split('\n').filter(Boolean);
     const name = (await git(p.path, ['config', 'user.name'])).out;

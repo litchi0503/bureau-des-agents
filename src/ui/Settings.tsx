@@ -6,6 +6,7 @@ import { POLES, ROLES } from '../../shared/activity.ts';
 import type { Pole, Quota } from '../../shared/protocol.ts';
 import {
   EFFORTS, MODELS, PRESET_TEAMS, PRESETS, presetOf, cloneTeam, type AlertSettings, type ModelId, type Settings,
+  COMPACT_STEPS, DEFAULT_COMPACT,
 } from '../../shared/settings.ts';
 import { applySound } from '../audio/sound.ts';
 import { sfx } from '../audio/sfx.ts';
@@ -115,6 +116,13 @@ function TeamTab({ draft, setDraft }: TabProps) {
       <div className="field">
         <span>Économie</span>
         <label className="radio"><input type="checkbox" checked={draft.lightSonnet} onChange={(e) => setDraft({ ...draft, lightSonnet: e.target.checked })} /> Rangement, docs ou git : Max et la Rédaction passent sur Sonnet 5.5</label>
+      </div>
+      <div className="field">
+        <span>Résumer le contexte à partir de</span>
+        <select value={draft.compactAt} onChange={(e) => setDraft({ ...draft, compactAt: Number(e.target.value) })} aria-label="Résumer le contexte à partir de">
+          {COMPACT_STEPS.map((n) => <option key={n} value={n}>{n.toLocaleString('fr-FR')} jetons{n === DEFAULT_COMPACT ? ' (conseillé)' : ''}</option>)}
+        </select>
+        <small className="muted">Au-delà, Claude Code résume la conversation de la séance. Plus c’est bas, moins chaque action coûte (tout le contexte est relu à chaque action).</small>
       </div>
     </>
   );

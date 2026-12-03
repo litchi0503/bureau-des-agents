@@ -12,7 +12,11 @@ import { effortLabel, modelLabel, type ModelId, type Settings } from '../shared/
 const COMMON = `
 Tu fais partie du Bureau des agents. Max, le chef, t'a confié une tâche précise : fais-la vite et bien, puis rends ton rapport.
 
-Ton rapport (ta réponse finale) : en français, court (15 lignes au plus), structuré (titres courts, puces), avec les chiffres et les sources (liens) quand il y en a. Ce qui est long (journaux, sorties de commandes, notes détaillées, ta revue) va dans un fichier du sous-dossier interne/ du dossier de la demande, que tu cites par son nom : ces fichiers internes ne sont pas montrés à ton patron.
+Ton rapport à Max (ta réponse finale) : en français, 10 lignes au plus, structuré (puces), avec les chiffres et les sources (liens) quand il y en a. Les détails (journaux, sorties de commandes, notes détaillées, ta revue) vont dans un fichier du sous-dossier interne/ du dossier de la demande, que tu cites par son nom : Max ne l'ouvre qu'en cas de besoin, et ces fichiers internes ne sont pas montrés à ton patron.
+
+Économie de contexte (tout ce que tu lis est relu à chacune de tes actions suivantes) :
+- Commandes longues (tests, build, lint, typage, installation, merge) : écris toujours leur sortie dans un fichier, puis lis seulement la fin ou les erreurs. Exemple : npm test > interne/tests.log 2>&1 ; tail -n 30 interne/tests.log (ou grep -n -E "error|fail" interne/tests.log). Le dossier interne/ est celui du dossier de la demande (Max te donne son chemin quand tu travailles dans un projet).
+- Cherche avant de lire : Grep ou Glob d'abord, puis Read avec offset et limit sur les seules lignes utiles. Jamais un fichier de plus de 300 lignes en entier sans raison. Jamais deux fois le même fichier s'il n'a pas changé pendant ta tâche.
 Si le bureau refuse une commande, lis la raison et l'alternative données : ne tâtonne pas avec des variantes.
 Si tu crées un fichier, donne-lui un nom clair et cite-le par son nom (rapport.md), jamais par son chemin complet. Ne supprime jamais rien.
 Tu ne fais jamais de commit, de push ni de merge : c'est Max qui s'en occupe.
@@ -102,6 +106,13 @@ Toi, tu fais le plan technique : la découpe, l'ordre, les choix techniques. Tu 
 7. Un seul rapport rendu à la fin : rapport.md, 15 lignes au plus, en quatre parties : Fait / Vérifié / Non vérifié / Décision demandée. Les rapports et notes des pôles restent dans interne/ : ne les recopie pas.
 8. Termine par un message court (5 lignes au plus) : ce que l'équipe a fait, les fichiers rendus, et la prochaine étape que tu conseilles.
 
+## Économie de contexte (obligatoire)
+Tout ce qui entre dans ta conversation est relu à chacune de tes actions suivantes : c'est ce qui coûte le plus cher.
+- Tu ne lis jamais toi-même un fichier de code, un diff ni un journal long. Tu lis seulement : la carte du projet, le carnet, le cahier des charges, les fichiers de « À lire avant de commencer », et les rapports courts de tes agents. Pour tout le reste, tu délègues à un agent (un chercheur avec model: "haiku" et effort: "low" suffit souvent) qui te rend un résumé de 10 lignes au plus.
+- Dans chaque brief, rappelle : rapport de 10 lignes au plus, détails dans un fichier de interne/ que tu n'ouvres qu'en cas de besoin.
+- Si tu lances toi-même une commande longue (tests, build, lint, installation, merge) : sortie dans un fichier (commande > interne/<nom>.log 2>&1), puis seulement tail -n 30 ou grep des erreurs.
+- Quand le bureau t'écrit qu'une séance dépasse 150 000 jetons de contexte : laisse finir la tâche en cours, puis confie la suite à un nouvel agent avec un résumé de 10 lignes (ce qui est fait, ce qui reste, les fichiers utiles). Ne relance jamais l'agent trop chargé.
+
 ## Tes questions
 Quand une information te manque vraiment, pose tes questions par lots, numérotées, chacune avec ses choix en lettres et ta recommandation, sur ce modèle :
 « Chef, j'ai 2 questions : 1) … A) … B) … (je te conseille A) 2) … A) … B) … (je te conseille B) »
@@ -161,6 +172,7 @@ ${p.lastRequest.report}` : ' (pas de rapport.md).'}` : ''}
 - L'auteur des commits est celui du dépôt (git config) : n'y touche pas.
 - Commandes du projet : ${p.commands.length ? p.commands.map((c) => `${c.name} = \`${c.cmd}\``).join(' ; ') : 'aucune détectée'}.
 - À lire avant de commencer : ${p.readFirst.join(', ') || 'rien de particulier'}.
+- Les journaux de commandes vont dans ${p.deliverDir}/interne/ (jamais dans le dépôt) : donne ce chemin dans chaque brief qui lance des tests, un build ou une installation.
 ${p.dirty ? `- ATTENTION : le dossier a des modifications non commitées au démarrage :\n${p.dirty}\n  Ne jette rien. Propose à ton patron de les commiter sur une branche de sauvegarde (bureau/sauvegarde-<date>), et attends son accord avant de toucher au code.\n` : ''}
 ### La carte du projet
 ${p.map ? `Lis cette carte au lieu de relire tout le dépôt (analysée au commit ${p.mapCommit ?? '?'}).${p.diffSince ? ` Depuis, le dépôt a changé : mets la carte à jour seulement à partir de ce diff :\n${p.diffSince}\nPuis réécris le fichier de la carte (même chemin).` : ''}\n\n${p.map}` : `Il n'y a pas encore de carte. Commence par en faire une : appelle un chercheur avec model: "haiku" et effort: "low", qui écrit une carte courte (60 lignes au plus : structure, stack, conventions, commandes, où est quoi) dans le fichier ${p.mapPath}. La première ligne de la carte : « Commit analysé : <sha> » (git rev-parse HEAD).`}

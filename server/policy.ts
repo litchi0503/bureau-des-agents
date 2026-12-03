@@ -561,3 +561,38 @@ export function withHint(why: string, kind: 'git' | 'review' | 'shell' | 'refuse
       : 'À la place : ne contourne pas le refus. Si ce geste est vraiment nécessaire, explique-le dans ton rapport : Max demandera la permission à ton patron. Pour lire l’état du dépôt, les commandes en lecture seule (git status, git log, git diff, ls, cat, grep) sont toujours permises.';
   return `${why}\n${hint}`;
 }
+
+/**
+ * Une commande longue (tests, build, lint, installation, merge) lancée sans que sa sortie aille dans un fichier :
+ * toute la sortie entrerait dans le contexte de l'agent, et serait relue à chaque action suivante. Renvoie le rappel
+ * à donner (la commande passe quand même), ou null.
+ */
+export function longOutputHint(cmd: string): string | null {
+  const long = commands(cmd).some((words) => {
+    let w = words;
+    while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0])) w = w.slice(1);
+    const name = path.basename(w[0] ?? '');
+    const a = w.slice(1).filter((x) => !x.startsWith('-'));
+    switch (name) {
+      case 'npm': case 'pnpm': case 'yarn': case 'bun':
+        if (['test', 't', 'install', 'i', 'ci', 'add'].includes(a[0] ?? '')) return true;
+        if (a[0] === 'run' || a[0] === 'run-script') return /^(test|build|lint|check|typecheck|type-check|e2e)(:|$)/.test(a[1] ?? '');
+        return name !== 'npm' && /^(test|build|lint|check|typecheck)(:|$)/.test(a[0] ?? '');
+      case 'npx': case 'pnpx': return ['tsc', 'vitest', 'jest', 'eslint', 'playwright', 'mocha', 'vite'].includes(a[0] ?? '');
+      case 'tsc': case 'vitest': case 'jest': case 'pytest': case 'phpunit': case 'phpstan': case 'mocha': case 'eslint': return true;
+      case 'node': return w.includes('--test');
+      case 'cargo': case 'go': return ['build', 'test', 'check'].includes(a[0] ?? '');
+      case 'make': case 'mvn': case 'gradle': case './gradlew': return true;
+      case 'composer': return ['install', 'update', 'test'].includes(a[0] ?? '');
+      case 'pip': case 'pip3': return a[0] === 'install';
+      case 'python': case 'python3': return w[1] === '-m' && ['pytest', 'unittest', 'pip'].includes(w[2] ?? '');
+      case 'git': return (gitArgs(w) ?? [])[0] === 'merge';
+      default: return false;
+    }
+  });
+  if (!long) return null;
+  // (vers /dev/null aussi : rien n'entre dans le contexte)
+  const toFile = redirectTargets(cmd).some((f) => !f.startsWith('&') && f !== '/dev/stdout' && f !== '/dev/stderr');
+  if (toFile || /\|\s*(tail|head|grep|wc)\b/.test(cmd)) return null;
+  return 'Rappel du bureau : la sortie de cette commande longue va entrer dans ton contexte, et sera relue à chaque action. La prochaine fois, écris-la dans un fichier (commande > interne/<nom>.log 2>&1, dans le dossier de la demande), puis lis seulement la fin ou les erreurs (tail -n 30, ou grep).';
+}

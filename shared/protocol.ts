@@ -57,6 +57,17 @@ export interface MissionInfo {
   /** la taille de la séance de Max (jetons de contexte du dernier échange) et l'heure de sa dernière activité */
   contextTokens?: number;
   lastActiveAt?: number;
+  /** la consommation de la demande (Max et tous ses agents, toutes les séances), d'après l'usage du flux */
+  usage?: MissionUsage;
+}
+
+/** Des jetons, comme Claude Code les compte : entrée, sortie, écriture et relecture du cache. */
+export interface TokenCount { input: number; output: number; cacheWrite: number; cacheRead: number }
+
+/** La consommation d'une demande : par modèle, et par agent (« chef » ou l'identifiant de l'agent). */
+export interface MissionUsage {
+  byModel: Record<string, TokenCount>;
+  byAgent: Record<string, { name: string; tokens: number; context: number; maxContext: number }>;
 }
 
 /**
@@ -77,6 +88,8 @@ export type OfficeEvent =
   | { k: 'report'; who: string; text: string }
   /** un agent a fini son travail et quitte son poste */
   | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number }
+  /** un échange avec le modèle : ses jetons (context = la taille du contexte relu à cet échange) */
+  | { k: 'usage'; who: string; model: string; input: number; output: number; cacheWrite: number; cacheRead: number }
   | { k: 'file'; file: FileInfo; isNew: boolean }
   /** full = la bulle montre l'action en entier (sinon, on répond dans le panneau, où tout est affiché) */
   | { k: 'ask'; who: string; requestId: string; tool: string; label: string; detail: string; full: boolean; scoped?: boolean }
@@ -169,8 +182,10 @@ export interface ProjectInfo {
   forbidden: string[];
   /** les commandes du projet (lint, typage, tests, build, merge), détectées puis confirmées */
   commands: { name: string; cmd: string; confirmed: boolean }[];
-  /** ce que Max lit avant chaque demande */
+  /** ce que Max lit avant chaque demande (des fichiers, jamais un dossier entier) */
   readFirst: string[];
+  /** calculé : les entrées de readFirst qui sont des dossiers (« Liste trop large, coûteux ») */
+  readFirstWide?: string[];
   /** le carnet : '' = celui du bureau (Projets/<projet>/carnet.md), sinon un fichier du dépôt (son backlog) */
   backlogFile: string;
   createdAt: number;
@@ -207,7 +222,7 @@ export interface CarnetInfo {
   /** la dernière chose que Max demande de valider */
   toValidate: string;
   /** les demandes passées du carnet (N° → mission), pour « Rejouer » et « Reprendre » */
-  missions: Record<string, { missionId: string; working: boolean }>;
+  missions: Record<string, { missionId: string; working: boolean; tokens?: number }>;
 }
 
 /** La pause café en cours : quelle demande, et quand elle reprend (ms). */
