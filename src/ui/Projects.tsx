@@ -7,6 +7,7 @@ import { savePref, useOffice } from '../state/store.ts';
 import { fmtDate, tilde } from './format.ts';
 import { mdToHtml } from './md.ts';
 import { shortTokens } from '../../shared/usage.ts';
+import { SERENA_VERSION } from '../../shared/serena.ts';
 
 function Frame({ title, sub, children, actions }: { title: React.ReactNode; sub?: React.ReactNode; children: React.ReactNode; actions?: React.ReactNode }) {
   const close = () => useOffice.setState({ modal: null });
@@ -165,6 +166,14 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
         <label className="toggle-line">
           <input type="checkbox" checked={p.chain !== false} onChange={(e) => { sfx('click'); send({ t: 'project_update', id: p.id, patch: { chain: e.target.checked } }); }} />
           <span>{p.chain !== false ? 'Activé : quand une demande se termine (et si le garde-fou le permet), Max lance la suivante du carnet qui est prête.' : 'Désactivé : Max attend que tu cliques « Lancer » dans le carnet.'}</span>
+        </label>
+        <h4 className="set-sec">Serena (expérimental)</h4>
+        <label className="toggle-line">
+          <input type="checkbox" checked={p.serena === true && p.serenaUv !== false} disabled={!p.serenaUv || p.busy} onChange={(e) => { sfx('click'); send({ t: 'project_update', id: p.id, patch: { serena: e.target.checked } }); }} />
+          <span>{!p.serenaUv
+            ? 'Indisponible : installe uv (docs.astral.sh/uv), puis rouvre cette fiche.'
+            : p.serena ? `Activé (Serena ${SERENA_VERSION}) : le chercheur, le développeur et le relecteur trouvent une fonction et ses appels sans lire les fichiers entiers. Lecture seule.`
+              : `Désactivé. Serena ${SERENA_VERSION} aide l’équipe à lire le code par symbole, pour économiser du contexte.`}</span>
         </label>
         <h4 className="set-sec">Fichier carnet</h4>
         <div className="kv2"><span>Carnet</span><input value={d.backlogFile} placeholder="(celui du bureau)" onChange={(e) => setD({ ...d, backlogFile: e.target.value })} aria-label="Fichier carnet dans le dépôt" /></div>

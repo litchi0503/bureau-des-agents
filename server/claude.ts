@@ -62,6 +62,10 @@ export interface ProcessOptions {
   autocompact?: number;
   /** des variables d'environnement en plus (le jeton du hook) */
   env?: Record<string, string>;
+  /** les serveurs MCP de la séance (--mcp-config, en JSON) : alors seulement eux (--strict-mcp-config) */
+  mcpConfig?: string;
+  /** des outils refusés en plus (--disallowedTools) */
+  disallowed?: string[];
 }
 
 type Json = Record<string, any>;
@@ -115,11 +119,13 @@ export class ClaudeProcess {
     if (o.allowedTools.length) args.push('--allowedTools', o.allowedTools.join(','));
     if (o.settings) args.push('--settings', o.settings);
     for (const d of o.addDirs ?? []) args.push('--add-dir', d);
+    // un serveur MCP propre à la demande (Serena) : seulement lui, aucun autre serveur de ta configuration
+    if (o.mcpConfig) args.push('--mcp-config', o.mcpConfig, '--strict-mcp-config');
     // les sections propres à la machine (dossier, git…) passent dans le premier message : le prompt système reste
     // identique d'une demande à l'autre (cache de prompt)
     args.push('--exclude-dynamic-system-prompt-sections');
     // pas de questions à choix multiples : le chef pose ses questions dans la conversation
-    args.push('--disallowedTools', 'AskUserQuestion');
+    args.push('--disallowedTools', ['AskUserQuestion', ...(o.disallowed ?? [])].join(','));
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       BUREAU_DES_AGENTS: '1',

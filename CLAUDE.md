@@ -21,7 +21,9 @@ gardent l'extension `.ts`, et rien qui demande une vraie compilation (pas d'`enu
   (les six pôles et les consignes de Max : partie fixe en tête, pour le cache de prompt), `hook.ts` (le hook PreToolUse, relié au
   serveur par un jeton), `policy.ts` (interdits git, Relecture, lecture seule), `guard.ts` (la règle du garde-fou), `watchdog.ts`
   (bloqué, planté), `history.ts` (l'historique des agents sur disque), `projects.ts` et `backlog.ts` (projets, carte, carnet),
-  `telegram.ts`, `opener.ts` (ouvrir un dossier, WSL compris).
+  `telegram.ts`, `opener.ts` (ouvrir un dossier, WSL compris), `serena.ts` (uv présent ?, `.serena/` dans `.git/info/exclude`).
+- **`shared/serena.ts`** : Serena (expérimental, par projet) : la commande épinglée passée par `--mcp-config` (avec
+  `--strict-mcp-config`), les outils de lecture permis, tous les autres refusés (`--disallowedTools` et le hook).
 - **`shared/settings.ts`** : les réglages (équipe, préréglages, garde-fou, suivi), partagés par le serveur et le navigateur.
 - **`shared/usage.ts`** : la consommation par demande (usage du flux, par modèle et par agent), l'alerte de contexte à 150 000.
 - **`shared/protocol.ts`** : tous les messages entre le serveur et le navigateur, et les événements (`OfficeEvent`) : `start`, `hire`,

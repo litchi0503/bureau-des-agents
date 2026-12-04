@@ -9,6 +9,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { OfficeEvent, ServerMsg } from '../shared/protocol.ts';
+import { SERENA_VERSION } from '../shared/serena.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'bureau-test-'));
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
@@ -365,3 +366,64 @@ test('Économie : seuil de résumé passé à Claude Code, consommation par dema
 function tokensOfMission(m: { usage?: { byModel: Record<string, { input: number; output: number; cacheWrite: number; cacheRead: number }> } }) {
   return Object.values(m.usage?.byModel ?? {}).reduce((s, c) => s + c.input + c.output + c.cacheWrite + c.cacheRead, 0);
 }
+
+test('Serena : décoché par défaut, lancé seulement pour un projet qui l’active, désactivé sans uv', async () => {
+  const { b } = await office('serena');
+  const argsFile = path.join(root, 'args-serena.jsonl');
+  process.env.FAKE_ARGS_FILE = argsFile;
+  process.env.BUREAU_UVX = 'true'; // « true --version » réussit : uv est là
+  const dir = repo('serena');
+  await b.addProject(dir);
+  let p = (await b.projectList())[0];
+  assert.equal(p.serena, undefined);
+  assert.equal(p.serenaUv, true);
+  await b.updateProject(p.id, { chain: false });
+  const launch = async (text: string) => {
+    await b.start(text, { projectId: p.id });
+    await until(done(b));
+    const all = readFileSync(argsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]).filter((a) => a.includes('stream-json'));
+    return all[all.length - 1];
+  };
+  const val = (a: string[], o: string) => a[a.indexOf(o) + 1];
+
+  // sans Serena : aucun serveur MCP en plus
+  let a = await launch('Compte les fichiers');
+  assert.ok(!a.includes('--mcp-config'));
+  assert.ok(!val(a, '--allowedTools').includes('mcp__serena__'));
+  b.close();
+
+  // avec Serena : la commande épinglée, seulement ce serveur, les outils de lecture permis, les autres refusés
+  await b.updateProject(p.id, { serena: true });
+  p = (await b.projectList())[0];
+  assert.equal(p.serena, true);
+  a = await launch('Trouve la fonction de connexion');
+  const cfg = JSON.parse(val(a, '--mcp-config'));
+  assert.equal(cfg.mcpServers.serena.command, 'true');
+  assert.ok(cfg.mcpServers.serena.args.includes(`git+https://github.com/oraios/serena@${SERENA_VERSION}`));
+  assert.equal(cfg.mcpServers.serena.args[cfg.mcpServers.serena.args.indexOf('--project') + 1], dir);
+  assert.ok(a.includes('--strict-mcp-config'));
+  assert.ok(val(a, '--allowedTools').split(',').includes('mcp__serena__find_symbol'));
+  const denied = val(a, '--disallowedTools').split(',');
+  assert.ok(denied.includes('AskUserQuestion') && denied.includes('mcp__serena__replace_symbol_body') && denied.includes('mcp__serena__execute_shell_command'));
+  const agents = JSON.parse(val(a, '--agents')) as Record<string, { tools: string[] }>;
+  assert.ok(agents.developpeur.tools.includes('mcp__serena__find_referencing_symbols'));
+  assert.match(val(a, '--append-system-prompt'), /Serena \(expérimental\) est activé/);
+  assert.match(readFileSync(path.join(dir, '.git', 'info', 'exclude'), 'utf8'), /^\.serena\/$/m);
+  assert.equal(execFileSync('git', ['status', '--porcelain', '--', '.gitignore'], { cwd: dir }).toString(), '');
+  // le hook : la lecture passe, l'écriture et le shell de Serena sont refusés
+  assert.equal((await b.onHook({ tool_name: 'mcp__serena__find_symbol', tool_input: { name_path_pattern: 'x' } })).exit, 0);
+  for (const t of ['replace_symbol_body', 'execute_shell_command', 'write_memory', 'un_outil_inconnu']) {
+    assert.equal((await b.onHook({ tool_name: `mcp__serena__${t}`, tool_input: {} })).exit, 2, t);
+  }
+  b.close();
+
+  // uv absent : la case est indisponible et la demande se fait sans Serena
+  process.env.BUREAU_UVX = path.join(root, 'pas-de-uvx');
+  p = (await b.projectList())[0];
+  assert.equal(p.serenaUv, false);
+  a = await launch('Relis le README');
+  assert.ok(!a.includes('--mcp-config'));
+  assert.ok(b.current!.log.some((l) => l.ev.k === 'note' && /uv n’est pas installé/.test(l.ev.text)));
+  delete process.env.FAKE_ARGS_FILE;
+  delete process.env.BUREAU_UVX;
+});
