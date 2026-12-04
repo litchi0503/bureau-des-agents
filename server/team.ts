@@ -7,6 +7,7 @@
 // le projet) vient après.
 import { POLES, ROLE_TOOLS, ROLES } from '../shared/activity.ts';
 import type { Pole } from '../shared/protocol.ts';
+import { SERENA_ALLOWED, SERENA_HINT } from '../shared/serena.ts';
 import { effortLabel, modelLabel, type ModelId, type Settings } from '../shared/settings.ts';
 
 const COMMON = `
@@ -61,15 +62,19 @@ export function poleModel(settings: Settings, pole: Pole, limited: ReadonlySet<s
   return p.fallback;
 }
 
+/** Les pôles qui lisent du code : ils reçoivent les outils de lecture de Serena quand il est activé. */
+export const SERENA_POLES: ReadonlySet<Pole> = new Set(['code', 'relecture', 'recherche']);
+
 /** La définition de l'équipe, au format de l'option --agents de Claude Code (model et effort par sous-agent). */
-export function agentsJson(settings: Settings, limited: ReadonlySet<string> = new Set()): string {
+export function agentsJson(settings: Settings, limited: ReadonlySet<string> = new Set(), serena = false): string {
   const out: Record<string, unknown> = {};
   for (const m of TEAM) {
     const p = settings.team[m.pole];
+    const withSerena = serena && SERENA_POLES.has(m.pole);
     out[ROLES[m.pole].type] = {
       description: m.description,
-      prompt: `${m.prompt}\n\n${COMMON}`,
-      tools: ROLE_TOOLS[m.pole],
+      prompt: `${m.prompt}\n\n${COMMON}${withSerena ? `\n${SERENA_HINT}` : ''}`,
+      tools: withSerena ? [...ROLE_TOOLS[m.pole], ...SERENA_ALLOWED] : ROLE_TOOLS[m.pole],
       model: poleModel(settings, m.pole, limited) ?? p.model,
       effort: p.effort,
     };
@@ -153,6 +158,8 @@ export interface ProjectBrief {
   requestId: string;
   /** le dossier de suivi du projet (Projets/<projet>/), lisible par toutes ses demandes */
   homeDir: string;
+  /** Serena (expérimental) est lancé pour cette demande */
+  serena?: boolean;
   /** la dernière demande du projet : son dossier (relatif à homeDir) et son rapport (court), s'il y en a */
   lastRequest?: { folder: string; report: string | null } | null;
 }
@@ -173,7 +180,7 @@ ${p.lastRequest.report}` : ' (pas de rapport.md).'}` : ''}
 - Commandes du projet : ${p.commands.length ? p.commands.map((c) => `${c.name} = \`${c.cmd}\``).join(' ; ') : 'aucune détectée'}.
 - À lire avant de commencer : ${p.readFirst.join(', ') || 'rien de particulier'}.
 - Les journaux de commandes vont dans ${p.deliverDir}/interne/ (jamais dans le dépôt) : donne ce chemin dans chaque brief qui lance des tests, un build ou une installation.
-${p.dirty ? `- ATTENTION : le dossier a des modifications non commitées au démarrage :\n${p.dirty}\n  Ne jette rien. Propose à ton patron de les commiter sur une branche de sauvegarde (bureau/sauvegarde-<date>), et attends son accord avant de toucher au code.\n` : ''}
+${p.serena ? `- Serena (expérimental) est activé : le chercheur, le développeur et le relecteur ont ses outils de lecture (aperçu des symboles, recherche de symbole, références, recherche de motif). Dans tes briefs de code, demande-leur de chercher par symbole avant de lire un fichier.\n` : ''}${p.dirty ? `- ATTENTION : le dossier a des modifications non commitées au démarrage :\n${p.dirty}\n  Ne jette rien. Propose à ton patron de les commiter sur une branche de sauvegarde (bureau/sauvegarde-<date>), et attends son accord avant de toucher au code.\n` : ''}
 ### La carte du projet
 ${p.map ? `Lis cette carte au lieu de relire tout le dépôt (analysée au commit ${p.mapCommit ?? '?'}).${p.diffSince ? ` Depuis, le dépôt a changé : mets la carte à jour seulement à partir de ce diff :\n${p.diffSince}\nPuis réécris le fichier de la carte (même chemin).` : ''}\n\n${p.map}` : `Il n'y a pas encore de carte. Commence par en faire une : appelle un chercheur avec model: "haiku" et effort: "low", qui écrit une carte courte (60 lignes au plus : structure, stack, conventions, commandes, où est quoi) dans le fichier ${p.mapPath}. La première ligne de la carte : « Commit analysé : <sha> » (git rev-parse HEAD).`}
 

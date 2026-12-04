@@ -24,6 +24,8 @@ import { branchFromRequest, dirtyTree, dropEmptyBranch, enrich, ensureCommitHook
 import { addRow, EMPTY_BACKLOG, nextId, parseBacklog, questionCount, setRow } from './backlog.ts';
 import { classifyBash, checkReadOnlyBash, checkReadOnlyWrite, gitVerdict, isMergeToBase, longOutputHint, withHint, type Ask, type GitContext } from './policy.ts';
 import type { ProjectBrief } from './team.ts';
+import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
+import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
 import { blockedFor, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
@@ -862,6 +864,8 @@ export class Bureau {
     const light = s.lightSonnet && lightRequest(cur.mission.prompt) && modelRank(chefModel) > modelRank('sonnet');
     if (light) chefModel = 'sonnet';
     const from = cur.mission.contextFrom ? this.mission(cur.mission.contextFrom) : null;
+    // Serena (expérimental) : lancé sur le dossier du projet, seulement si la fiche du projet l'active
+    const serenaDir = cur.brief?.serena ? this.project(cur.mission.projectId ?? '')?.path ?? null : null;
     const addDirs = [...(cur.brief ? [cur.mission.folder, path.dirname(cur.brief.mapPath)] : []), ...(from && !cur.brief ? [from.folder] : [])];
     // le Normalizer renvoie vers la mission courante ; « proc » est connu dès que la ligne suivante a tourné
     const norm: Normalizer = new Normalizer({
@@ -876,8 +880,9 @@ export class Bureau {
       {
         bin: this.claude.path, cwd: cur.brief ? this.project(cur.mission.projectId ?? '')?.path ?? cur.mission.folder : cur.mission.folder,
         addDirs: addDirs.length ? addDirs : undefined, permissionMode: s.permission === 'ask' ? 'acceptEdits' : 'auto',
-        model: chefModel, effort: s.team.chef.effort, autocompact: s.compactAt, resume, tools: SESSION_TOOLS, allowedTools: ALWAYS_ALLOWED,
-        agents: agentsJson(s, limited), appendSystemPrompt: chefPrompt(readRules(this.dir), s, limited, cur.brief), useApiKey: process.env.BUREAU_USE_API_KEY === '1',
+        model: chefModel, effort: s.team.chef.effort, autocompact: s.compactAt, resume, tools: SESSION_TOOLS, allowedTools: serenaDir ? [...ALWAYS_ALLOWED, ...SERENA_ALLOWED] : ALWAYS_ALLOWED,
+        ...(serenaDir ? { mcpConfig: serenaMcpConfig(serenaDir, uvxBin()), disallowed: SERENA_DENIED } : {}),
+        agents: agentsJson(s, limited, !!serenaDir), appendSystemPrompt: chefPrompt(readRules(this.dir), s, limited, cur.brief), useApiKey: process.env.BUREAU_USE_API_KEY === '1',
         settings: this.hookSettings(), env: { BUREAU_HOOK_URL: this.hookUrl, BUREAU_HOOK_TOKEN: this.hookToken },
       },
       (m) => {
@@ -1250,7 +1255,7 @@ export class Bureau {
   /** Les hooks du garde-fou, passés à Claude Code par --settings (actifs même en mode restreint). */
   private hookSettings(): string {
     const command = `"${process.execPath}" "${HOOK_SCRIPT}"`;
-    return JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Agent|Task|Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command, timeout: 1800 }] }] } });
+    return JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Agent|Task|Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__serena__.*', hooks: [{ type: 'command', command, timeout: 1800 }] }] } });
   }
 
   /** Le jeton présenté par le hook est-il le bon ? (comparaison à temps constant) */
@@ -1270,6 +1275,8 @@ export class Bureau {
     const agentType = typeof p.agent_type === 'string' ? p.agent_type : '';
     const pole = agentType ? roleOfType(agentType) : 'chef';
     const who = (agentType && cur.live.norm.agentOfTaskId(String(p.agent_id ?? ''))) || 'chef';
+    // Serena : seulement ses outils de lecture (les écritures passent par Write et Edit, surveillés ici)
+    if (isSerenaTool(tool)) return serenaToolAllowed(tool) ? pass : { exit: 2, stderr: 'Cet outil de Serena est interdit dans le bureau (lecture seule) : modifie les fichiers avec Write ou Edit, et lance les commandes avec Bash.' };
     if (tool === 'Agent' || tool === 'Task') return this.hookAgent(cur, input, String(p.tool_use_id ?? ''));
     let why: string | null = null;
     // un rappel ajouté au contexte de l'agent, sans bloquer l'appel (une commande longue sans redirection)
@@ -1581,6 +1588,7 @@ export class Bureau {
       const holder = this.locks.holder(p.id);
       e.busy = !!holder && this.current?.mission.id === holder && this.current.mission.status === 'working';
       e.missionId = holder ?? undefined;
+      e.serenaUv = !!(await findUvx());
       out.push(e);
     }
     return out;
@@ -1664,6 +1672,7 @@ export class Bureau {
       p.readFirst = list;
     }
     if (typeof patch.chain === 'boolean') p.chain = patch.chain;
+    if (typeof patch.serena === 'boolean') p.serena = patch.serena;
     if (typeof patch.backlogFile === 'string') { const f = patch.backlogFile.trim(); if (!f.includes('..') && !path.isAbsolute(f)) p.backlogFile = f.slice(0, 200); }
   }
 
@@ -1778,6 +1787,8 @@ export class Bureau {
       if (dirty) notes.push('Le dépôt a des modifications non commitées : Max ne jette rien et te propose une branche de sauvegarde.');
     }
     const brief = await this.projectBrief(p, m, branch, requestId, dirty);
+    if (p.serena && !brief.serena) notes.push('Serena est coché, mais uv n’est pas installé : cette demande se fait sans Serena.');
+    if (brief.serena) notes.push(`Serena ${SERENA_VERSION} (expérimental) : l’équipe lit le code par symbole, en lecture seule.`);
     return { ...brief, notes };
   }
 
@@ -1785,7 +1796,11 @@ export class Bureau {
     const mapPath = path.join(projectHome(this.dir, p), 'carte.md');
     const ctx = await mapContext(p.path, mapPath);
     const f = this.carnetFile(p);
+    // Serena : seulement si la fiche le demande et que uv est là ; son dossier .serena/ reste hors des commits
+    const serena = p.serena === true && !!(await findUvx());
+    if (serena) await excludeSerenaDir(p.path).catch(() => false);
     return {
+      serena,
       name: p.name, access: p.access, base: p.base, branch, forbidden: p.forbidden,
       commands: p.commands.filter((c) => c.confirmed).map((c) => ({ name: c.name, cmd: c.cmd })),
       readFirst: p.readFirst, map: ctx.map, mapCommit: ctx.commit, diffSince: ctx.diff,

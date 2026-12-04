@@ -74,6 +74,11 @@ entreprise. Max le lit avant chaque mission, et l'équipe travaille pour toi, pa
 - **Travailler dans un dossier existant** (📂 Projets) : ton dépôt git, avec un accès réglé (lecture seule, code sur branche,
   code + push), une branche `bureau/<demande>` par demande, des branches interdites, et le carnet de Max (les demandes, leurs
   8 étapes, ses questions, tes validations).
+- **Serena (expérimental)**, projet par projet (case dans la fiche du projet, décochée par défaut) : l'équipe trouve une fonction,
+  ses appels ou l'aperçu d'un fichier sans lire les fichiers entiers. Version épinglée : Serena `v2.1.0`
+  ([github.com/oraios/serena](https://github.com/oraios/serena), non incluse dans le bureau : téléchargée par uv au premier lancement), lancée par `uvx` : il faut
+  [uv](https://docs.astral.sh/uv/) (sinon la case est grisée). Lecture seule : seuls ses outils de lecture sont permis, ses outils
+  d'écriture, de shell et de mémoire sont refusés. Son dossier `.serena/` est ajouté à `.git/info/exclude` du projet (jamais commité).
 - **Recevoir Max sur Telegram** : ses questions, les plantages, les pauses café, la fin d'une demande ; tu réponds `1A 2B`, `OK`,
   ou tu lances une demande avec `/demande`.
 - **Rejouer une mission** (`H`, puis « Rejouer ») : elle se remontre à l'identique, sans relancer l'équipe ni consommer ton abonnement.

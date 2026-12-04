@@ -197,6 +197,10 @@ export interface ProjectInfo {
   map?: { commit: string; at: number } | null;
   /** enchaîner les demandes du carnet (activé si absent) */
   chain?: boolean;
+  /** Serena (expérimental) : la lecture du code par symbole, pour les demandes de ce projet (désactivé si absent) */
+  serena?: boolean;
+  /** calculé : uv est installé (sinon Serena ne peut pas être lancé) */
+  serenaUv?: boolean;
   busy?: boolean;
   missionId?: string;
 }

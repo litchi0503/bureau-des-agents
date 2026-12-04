@@ -112,6 +112,15 @@ export function describeAct(tool: string, input: Record<string, unknown> | undef
     case 'Skill': return { kind: 'skill', label: `J’applique la méthode ${cut(i.skill ?? i.name, 24)}`, detail: String(i.args ?? '') };
     case 'ToolSearch': return { kind: 'other', label: 'Je cherche le bon outil', detail: String(i.query ?? '') };
   }
+  // Serena : la lecture du code par symbole
+  if (tool.startsWith('mcp__serena__')) {
+    const what = String(i.name_path_pattern ?? i.name_path ?? i.substring_pattern ?? i.relative_path ?? '');
+    const action = tool.slice('mcp__serena__'.length);
+    const label = action === 'get_symbols_overview' ? `Je survole ${cut(i.relative_path, 30)}`
+      : action === 'find_referencing_symbols' ? `Je cherche qui appelle ${cut(what, 26)}`
+        : action === 'search_for_pattern' ? `Je cherche « ${cut(what, 28)} »` : `Je cherche ${cut(what, 30)}`;
+    return { kind: 'read', label, detail: `Serena : ${action}${i.relative_path ? ' dans ' + String(i.relative_path) : ''}` };
+  }
   if (tool.startsWith('mcp__')) {
     const { server, action } = mcpName(tool);
     return { kind: 'mcp', label: `Je passe par ${server}`, detail: action };
