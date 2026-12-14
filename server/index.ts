@@ -24,11 +24,13 @@ const DEV = args.has('--dev');
 const PORT = Number(process.env.PORT ?? 4848);
 const HOST = '127.0.0.1';
 const DEV_PORT = 5174;
+// Origines supplémentaires autorisées à ouvrir le WebSocket (liste séparée par des virgules).
+const BUREAU_ORIGINS = (process.env.BUREAU_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean);
 
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:",
   "font-src 'self' data:", "media-src 'self' blob: data:", "worker-src 'self' blob:",
-  `connect-src 'self' ws://localhost:${PORT} ws://127.0.0.1:${PORT}`, "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+  `connect-src 'self' ws://localhost:${PORT} ws://127.0.0.1:${PORT}${BUREAU_ORIGINS.filter((o) => o.startsWith('https://')).map((o) => ` wss://${o.slice(8)}`).join('')}`, "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
 ].join('; ');
 
 const TYPES: Record<string, string> = {
@@ -145,7 +147,7 @@ async function preview(url: URL, res: http.ServerResponse) {
 
 // ── La connexion avec le bureau ──
 // Seul le bureau lui-même peut se connecter (et, en développement, la page servie par Vite).
-const allowedOrigins = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`, ...(DEV ? [`http://localhost:${DEV_PORT}`, `http://127.0.0.1:${DEV_PORT}`] : [])]);
+const allowedOrigins = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`, ...(DEV ? [`http://localhost:${DEV_PORT}`, `http://127.0.0.1:${DEV_PORT}`] : []), ...BUREAU_ORIGINS]);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 1_000_000 });
 
 server.on('upgrade', (req, socket, head) => {
