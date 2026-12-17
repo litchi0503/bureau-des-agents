@@ -1165,8 +1165,10 @@ export class Bureau {
     await this.convChain;
     const parse = (raw: string) => raw.split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l) as ConvLine]; } catch { return []; } });
     const own = parse(await readFile(path.join(m.folder, 'conversation.jsonl'), 'utf8').catch(() => ''));
-    const rec = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
     const first = own[0]?.at;
+    // conversation.jsonl couvre la demande depuis son début : inutile de relire l'enregistrement (gros fichier)
+    const covered = first !== undefined && m.createdAt !== undefined && first - m.createdAt < 60_000;
+    const rec = covered ? '' : await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
     // ce qui précède conversation.jsonl, retrouvé dans l'enregistrement de la demande (les textes de Max y sont entiers)
     const before: ConvLine[] = [];
     for (const line of rec.split('\n')) {
@@ -1440,6 +1442,7 @@ export class Bureau {
     if (cur.budgetAsked) {
       const q = `J’ai consommé ${Math.round((cur.budgetUsed ?? 0) * 100)} % de la semaine sur cette demande (budget : ${this.settings.guard.budget} %). Je continue ?`;
       this.record(cur, { k: 'say', who: 'chef', text: q });
+      this.conv(cur, { at: Date.now(), who: 'max', via: 'bureau', text: q });
       cur.lastChefText = q;
       this.state.askedBy = m.id;
       this.notify('question', `Max : ${q}`);
