@@ -3,14 +3,14 @@ import { useEffect, useRef, useState } from 'react';
 import type { ServiceCheck, ProjectInfo } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
 import { resumeMission } from '../net/link.ts';
-import { savePref, useOffice } from '../state/store.ts';
+import { guardedClose, savePref, useDirty, useOffice } from '../state/store.ts';
 import { fmtDate, tilde } from './format.ts';
 import { mdToHtml } from './md.ts';
 import { shortTokens } from '../../shared/usage.ts';
 import { SERENA_VERSION } from '../../shared/serena.ts';
 
 function Frame({ title, sub, children, actions }: { title: React.ReactNode; sub?: React.ReactNode; children: React.ReactNode; actions?: React.ReactNode }) {
-  const close = () => useOffice.setState({ modal: null });
+  const close = () => guardedClose(() => useOffice.setState({ modal: null }));
   return (
     <div className="modal-back" onClick={close}>
       <div className="modal xl" role="dialog" onClick={(e) => e.stopPropagation()}>
@@ -78,6 +78,7 @@ function AddProject({ onDone }: { onDone: () => void }) {
   const send = useOffice((s) => s.send);
   const [path, setPath] = useState('');
   const [pick, setPick] = useState(false);
+  useDirty(!!path.trim());
   return (
     <div className="proj-body">
       <h3>Ajouter un projet</h3>
@@ -105,6 +106,7 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
   const [pick, setPick] = useState(false);
   const [newForbidden, setNewForbidden] = useState('');
   const [newRead, setNewRead] = useState('');
+  useDirty(!same(d, p) || !!newForbidden.trim() || !!newRead.trim());
   // la fiche revient du serveur (après un enregistrement, ou à chaque mise à jour de la liste) : on ne jette pas
   // ce que tu es en train de changer, on reprend seulement ce que le serveur calcule
   const prev = useRef(p);
@@ -258,7 +260,7 @@ function RequestList({ carnet }: { carnet: NonNullable<ReturnType<typeof useOffi
     <section className="req-list" aria-label="Les demandes suivies par le bureau">
       <h4 className="set-sec">Les demandes <span className="muted small">({list.length}, la plus récente d’abord)</span></h4>
       <div className="req-table" role="table">
-        <div className="req-row req-head" role="row"><span>N°</span><span>Demande</span><span>Date</span><span>Étape</span><span>État</span><span title="Les jetons de toute la demande : Max et ses agents">Conso</span><span title="La part des jetons relus depuis le cache (le contexte relu à chaque action)">Relecture</span><span>Le plus coûteux</span></div>
+        <div className="req-row req-head" role="row"><span>N°</span><span>Demande</span><span>Date</span><span>Étape</span><span>État</span><span title="Les jetons de toute la demande : Max et ses agents">Conso</span><span title="La part des jetons relus depuis le cache (le contexte relu à chaque action)">Relecture</span><span>Le plus coûteux</span><span aria-label="Conversation" /></div>
         {list.slice(p * REQ_PAGE, p * REQ_PAGE + REQ_PAGE).map((r) => (
           <div key={r.missionId} className="req-row" role="row">
             <code data-k="N°">{r.id || '—'}</code>
@@ -269,6 +271,7 @@ function RequestList({ carnet }: { carnet: NonNullable<ReturnType<typeof useOffi
             <span data-k="Conso">{r.tokens ? shortTokens(r.tokens) : '—'}</span>
             <span data-k="Relecture" className="muted">{r.tokens ? `${r.cacheReadPct} %` : '—'}</span>
             <span data-k="Le plus coûteux" className="muted">{r.top ? `${r.top.name} (${shortTokens(r.top.tokens)})` : '—'}</span>
+            <span data-k=""><button className="btn small" onClick={() => { sfx('open'); useOffice.setState({ modal: { kind: 'conversation', missionId: r.missionId, title: r.title } }); }}>💬 Conversation</button></span>
           </div>
         ))}
       </div>
@@ -294,6 +297,7 @@ export function CarnetRoom({ projectId }: { projectId: string }) {
   const [text, setText] = useState('');
   const [adding, setAdding] = useState(false);
   const [modify, setModify] = useState('');
+  useDirty(!!text.trim() || !!modify.trim());
   useEffect(() => {
     send({ t: 'carnet', projectId });
     const t = setInterval(() => send({ t: 'carnet', projectId }), 5000);

@@ -13,7 +13,8 @@ import type { PlanItem, Role } from '../../shared/protocol.ts';
 import { jukebox, TRACKS } from '../audio/music.ts';
 import { sfx } from '../audio/sfx.ts';
 import { world } from '../engine/instance.ts';
-import { savePref, teamList, useOffice, type ActView, type AgentView, type Tod } from '../state/store.ts';
+import { ConversationView } from './Conversation.tsx';
+import { guardedClose, savePref, teamList, useOffice, type ActView, type AgentView, type Tod } from '../state/store.ts';
 import { useShallow } from 'zustand/react/shallow';
 import { fileIcon, fmtClock, fmtDate, fmtDuration, fmtSize, plural, readable, tilde } from './format.ts';
 import { party } from './interact.ts';
@@ -26,7 +27,7 @@ const ICON: Record<string, string> = {
 };
 
 function Shell({ title, sub, wide, children, onClose }: { title: React.ReactNode; sub?: React.ReactNode; wide?: boolean; children: React.ReactNode; onClose?: () => void }) {
-  const close = onClose ?? (() => useOffice.setState({ modal: null }));
+  const close = () => guardedClose(onClose ?? (() => useOffice.setState({ modal: null })));
   return (
     <div className="modal-back" onClick={close}>
       <div className={`modal room ${wide ? 'wide' : ''}`} onClick={(e) => e.stopPropagation()}>
@@ -69,6 +70,7 @@ export function Rooms() {
     case 'projects': return <ProjectsRoom id={modal.id} />;
     case 'carnet': return <CarnetRoom projectId={modal.projectId} />;
     case 'telegram': return <TelegramRoom />;
+    case 'conversation': return <Shell title="💬 Conversation" sub={modal.title ? `Demande : ${modal.title}` : undefined} wide><ConversationView missionId={modal.missionId} /></Shell>;
   }
 }
 
@@ -116,7 +118,7 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
   const connection = useOffice((s) => s.connection);
   const replaying = useOffice((s) => s.replaying);
   const working = useOffice((s) => s.busySince !== null);
-  const [tab, setTab] = useState<'log' | 'brief' | 'report' | 'files'>('log');
+  const [tab, setTab] = useState<'log' | 'brief' | 'report' | 'files' | 'conv'>('log');
   const [filter, setFilter] = useState('all');
   const now = useNow(1000);
   // le journal vient du serveur (l'historique sur disque) : les 200 derniers événements, « Plus ancien » en ajoute 200 ;
@@ -214,6 +216,7 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
         <button className={tab === 'brief' ? 'on' : ''} onClick={() => setTab('brief')}>{isChef ? 'Ta demande' : 'Mission de Max'}</button>
         <button className={tab === 'report' ? 'on' : ''} onClick={() => setTab('report')}>Rapport</button>
         <button className={tab === 'files' ? 'on' : ''} onClick={() => setTab('files')}>Fichiers{files.length ? ` (${files.length})` : ''}</button>
+        {isChef && missionId && <button className={tab === 'conv' ? 'on' : ''} onClick={() => setTab('conv')}>Conversation</button>}
       </nav>
       {tab === 'log' && (
         <>
@@ -237,6 +240,7 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
                 )}
         </>
       )}
+      {tab === 'conv' && missionId && <ConversationView missionId={missionId} />}
       {tab === 'brief' && <p className="brief">{prompt ? tidy(prompt) : '—'}</p>}
       {tab === 'report' && (html ? <div className="md report" dangerouslySetInnerHTML={{ __html: html }} /> : <p className="muted small">Pas encore de rapport.</p>)}
       {tab === 'files' && (files.length && mission ? <FileActions files={files} missionId={mission.id} disabled={replaying} send={send} /> : <p className="muted small">Aucun fichier rangé par {name}.</p>)}

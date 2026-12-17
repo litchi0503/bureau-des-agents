@@ -1,7 +1,7 @@
 // Corrections 4 : Max repart à neuf entre deux étapes (etat.md), au seuil de 80 000 jetons et après une validation.
 // Avec le faux « claude » (test/fake/claude.mjs) : rien n'est dépensé.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -431,4 +431,48 @@ test('Corrections 6 B9 : le pôle Communication (communicant), ses outils, ses c
   const r = await b.onHook({ tool_name: 'Write', tool_input: { file_path: path.join(COMM_SKILLS_DIR, 'linkedin.md'), content: 'x' } });
   assert.equal(r.exit, 2);
   b.stop();
+});
+
+test('Corrections 6 B11 : conversation.jsonl garde tout (toi, Max en entier, séances), et se reconstruit pour une ancienne demande', async () => {
+  const { b, msgs } = await office('conv');
+  await b.start('Première étape ETAPE : fais le point CONV-DEBUT');
+  await until(() => b.current?.mission.status === 'done');
+  const m = b.current!.mission;
+  b.say('Valider CONV-SUITE');
+  await until(() => b.current?.mission.status === 'done' && msgs.filter((x) => x.t === 'ev' && x.ev.k === 'say').length >= 3);
+  await new Promise((r) => setTimeout(r, 200));
+  const c = await b.conversation(m.id);
+  const mine = c.lines.filter((l) => l.who === 'toi').map((l) => l.text);
+  assert.ok(mine.some((t) => t.includes('CONV-DEBUT')), 'ta demande, telle que tu l’as écrite');
+  assert.ok(!mine.some((t) => t.startsWith('[Demande')), 'sans le contexte ajouté par le bureau');
+  assert.ok(mine.some((t) => t === 'Valider CONV-SUITE'));
+  assert.ok(c.lines.some((l) => l.kind === 'session'), 'le séparateur « Nouvelle séance »');
+  // chaque message de Max est là, en entier
+  const says = msgs.filter((x): x is Extract<ServerMsg, { t: 'ev' }> => x.t === 'ev' && x.ev.k === 'say' && (x.ev as { who: string }).who === 'chef').map((x) => (x.ev as { text: string }).text.trim()).filter(Boolean);
+  const maxLines = c.lines.filter((l) => l.who === 'max').map((l) => l.text.trim());
+  for (const t of says) assert.ok(maxLines.includes(t), `message de Max gardé en entier : ${t.slice(0, 40)}`);
+  assert.ok(c.lines.every((l) => typeof l.at === 'number' && (l.via === 'bureau' || l.via === 'telegram')));
+  // la conversation et etat.md ne sont pas des rendus
+  const files = msgs.filter((x) => x.t === 'ev' && x.ev.k === 'file').map((x) => ((x as Extract<ServerMsg, { t: 'ev' }>).ev as unknown as { path: string }).path);
+  assert.ok(!files.includes('conversation.jsonl') && !files.includes('etat.md'));
+  // une ancienne demande (sans conversation.jsonl) : reconstruite depuis son enregistrement
+  rmSync(path.join(m.folder, 'conversation.jsonl'));
+  const old = await b.conversation(m.id);
+  assert.equal(old.rebuilt, true);
+  assert.ok(old.lines.some((l) => l.who === 'toi' && l.text.includes('CONV-DEBUT')));
+  assert.ok(old.lines.some((l) => l.who === 'max'));
+});
+
+test('Corrections 6 B13 : le texte relu dans la fenêtre de reprise remplace celui gardé ; B12 : les notes internes sur demande', async () => {
+  const { b } = await office('reprise');
+  await b.start('Une demande courte');
+  await until(() => b.current?.mission.status === 'done');
+  const m = b.current!.mission;
+  mkdirSync(path.join(m.folder, 'interne', 'logs'), { recursive: true });
+  writeFileSync(path.join(m.folder, 'interne', 'logs', 'tests.log'), 'ok');
+  const internal = await b.internalFiles(m.id);
+  assert.deepEqual(internal.map((f) => f.path), ['interne/logs/tests.log']);
+  await b.resumeChoice('summary', m.id, '  TEXTE-RELU-ET-MODIFIE  ');
+  await until(() => !!b.current && b.current.mission.id !== m.id && b.current.mission.status === 'done', 15000);
+  assert.match(sessionsText(), /répondre à ce message de ton patron : « TEXTE-RELU-ET-MODIFIE »/);
 });

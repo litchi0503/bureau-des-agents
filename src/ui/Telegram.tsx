@@ -2,7 +2,7 @@
 // Le token ne revient jamais à l'écran une fois enregistré : le bureau ne montre que « relié » ou « non relié ».
 import { useState } from 'react';
 import { sfx } from '../audio/sfx.ts';
-import { useOffice } from '../state/store.ts';
+import { guardedClose, useDirty, useOffice } from '../state/store.ts';
 
 const STEPS = ['Créer le bot', 'Coller le token', 'Envoyer /start', 'Message de test'];
 
@@ -14,9 +14,10 @@ export function TelegramRoom() {
   const [view, setView] = useState<number>(serverStep >= 2 ? serverStep : 0);
   const [token, setToken] = useState('');
   const [show, setShow] = useState(false);
+  useDirty(!!token.trim());
   // l'étape affichée : celle du serveur dès que le token est enregistré (sauf retour en arrière)
   const shown = serverStep >= 2 ? (view === 1 ? 1 : Math.max(serverStep, Math.min(view, 3))) : Math.min(view, 1);
-  const close = () => useOffice.setState({ modal: null });
+  const close = () => guardedClose(() => useOffice.setState({ modal: null }));
   return (
     <div className="modal-back" onClick={close}>
       <div className="modal tg" role="dialog" aria-label="Relier Max à Telegram" onClick={(e) => e.stopPropagation()}>

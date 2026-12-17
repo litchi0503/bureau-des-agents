@@ -10,7 +10,7 @@ import {
 } from '../../shared/settings.ts';
 import { applySound } from '../audio/sound.ts';
 import { sfx } from '../audio/sfx.ts';
-import { savePref, useOffice } from '../state/store.ts';
+import { guardedClose, savePref, useDirty, useOffice } from '../state/store.ts';
 import { tilde } from './format.ts';
 import { RefreshButton } from './Refresh.tsx';
 
@@ -30,9 +30,10 @@ export function SettingsPanel() {
   const [draft, setDraft] = useState<Settings>(settings);
   // à chaque ouverture, on repart des réglages enregistrés
   useEffect(() => { if (open) setDraft(settings); }, [open, settings]);
+  useDirty(open && JSON.stringify(draft) !== JSON.stringify(settings));
   if (!open) return null;
-  const close = () => useOffice.setState({ settingsOpen: false });
-  const save = () => { sfx('click'); useOffice.getState().send({ t: 'settings', settings: draft }); close(); };
+  const close = () => guardedClose(() => useOffice.setState({ settingsOpen: false }));
+  const save = () => { sfx('click'); useOffice.getState().send({ t: 'settings', settings: draft }); useOffice.setState({ settingsOpen: false, dirtyForm: false }); };
   return (
     <div className="modal-back" onClick={close}>
       <div className="modal settings2" role="dialog" aria-label="Réglages du bureau" onClick={(e) => e.stopPropagation()}>

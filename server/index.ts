@@ -184,6 +184,16 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
     case 'start':
       await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined });
       break;
+    case 'internal_files': {
+      const missionId = str(m.missionId, 40);
+      send({ t: 'internal_files', missionId, files: await bureau.internalFiles(missionId) });
+      break;
+    }
+    case 'conversation': {
+      const missionId = str(m.missionId, 40);
+      send({ t: 'conversation', missionId, ...(await bureau.conversation(missionId)) });
+      break;
+    }
     case 'services_restart':
       send({ t: 'toast', kind: 'info', text: await bureau.restartServices(str(m.projectId, 40)) });
       break;
@@ -192,7 +202,7 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
       await bureau.resume(str(m.missionId, 40), { check: true });
       break;
     case 'resume_choice':
-      send({ t: 'toast', kind: 'info', text: await bureau.resumeChoice(m.choice === 'force' ? 'force' : 'summary', str(m.missionId, 40)) });
+      send({ t: 'toast', kind: 'info', text: await bureau.resumeChoice(m.choice === 'force' ? 'force' : 'summary', str(m.missionId, 40), typeof m.text === 'string' ? m.text.slice(0, 100_000) : undefined) });
       break;
     case 'refresh_quota':
       send({ t: 'toast', kind: 'info', text: await bureau.refreshQuota() });

@@ -6,7 +6,7 @@ import { ROLES } from '../../shared/activity.ts';
 import { sfx } from '../audio/sfx.ts';
 import { world } from '../engine/instance.ts';
 import { robotSprite } from '../engine/robots.ts';
-import { useOffice } from '../state/store.ts';
+import { drafts, useOffice } from '../state/store.ts';
 import { tidy } from './tidy.ts';
 import { dictationHelp, useDictation } from './voice.ts';
 
@@ -161,6 +161,33 @@ function Composer() {
   const area = useRef<HTMLTextAreaElement>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  // le brouillon de cette demande (ou de la prochaine, par projet) : gardé à chaque frappe, rendu au retour
+  const key = mission ? mission.id : `new:${projectId || ''}`;
+  const loaded = useRef('');
+  useEffect(() => {
+    let t = drafts.get(key);
+    // envoyé mais jamais accusé par le serveur (bureau coupé, page rechargée) : le texte revient
+    const p = drafts.getPending(key);
+    if (p && Date.now() - p.at > 10_000) { drafts.dropPending(key); if (!t.includes(p.text)) t = t ? `${t}\n${p.text}` : p.text; }
+    loaded.current = key;
+    setText(t);
+  }, [key]);
+  useEffect(() => { if (loaded.current === key) drafts.set(key, text); }, [text, key]);
+  // une erreur juste après l'envoi : le texte revient dans le champ
+  const toasts = useOffice((s) => s.toasts);
+  useEffect(() => {
+    const last = toasts[toasts.length - 1];
+    const p = drafts.getPending(key);
+    if (last?.kind === 'error' && p && Date.now() - p.at < 15_000) { drafts.dropPending(key); setText((cur) => (cur ? cur : p.text)); }
+  }, [toasts, key]);
+  // la zone grandit avec le texte, jusqu'à 10 lignes
+  useEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const line = parseFloat(getComputedStyle(el).lineHeight) || 21;
+    el.style.height = `${Math.min(el.scrollHeight + 2, line * 10 + 22)}px`;
+  }, [text]);
 
   // un exemple choisi ailleurs (ou « demander une retouche ») remplit la zone de texte
   useEffect(() => {
@@ -188,6 +215,8 @@ function Composer() {
       send({ t: 'start', prompt: t, bypass: bypass && allowBypass, projectId: projectId || undefined, ...(contextFrom ? { contextFrom: contextFrom.missionId } : {}) });
       useOffice.setState({ contextFrom: null });
     } else send({ t: 'say', text: t });
+    // le brouillon n'est effacé qu'à l'accusé du serveur : en attendant, il est gardé à part
+    drafts.pending(key, t);
     setText('');
     setBypass(false);
   };
@@ -198,7 +227,8 @@ function Composer() {
         <textarea
           ref={area}
           value={text}
-          rows={2}
+          rows={3}
+          aria-label="Ton message à Max (Entrée pour envoyer, Maj + Entrée pour aller à la ligne)"
           placeholder={demo ? 'C’est une démo : la vraie version tourne sur ton ordinateur, avec Claude Code.' : replaying ? 'Rediffusion en cours…' : placeholder}
           disabled={replaying}
           onChange={(e) => setText(e.target.value)}
@@ -217,16 +247,16 @@ function Composer() {
         </button>
         {busy && !replaying ? (
           <>
-            {text.trim() && <button className="btn primary send" onClick={submit}>Envoyer</button>}
-            <button className="btn stop" onClick={() => { sfx('click'); send({ t: 'stop' }); }}>■ Arrêter</button>
+            {text.trim() && <button className="btn primary send" aria-label="Envoyer" onClick={submit}><span className="btn-label">Envoyer</span><span className="btn-ico" aria-hidden="true">➜</span></button>}
+            <button className="btn stop" aria-label="Arrêter" onClick={() => { sfx('click'); send({ t: 'stop' }); }}>■<span className="btn-label"> Arrêter</span></button>
           </>
         ) : (
-          <button className="btn primary send" disabled={!text.trim() || replaying} onClick={submit}>
-            {mode === 'new' ? 'C’est parti' : 'Envoyer'} <span aria-hidden="true">➜</span>
+          <button className="btn primary send" aria-label={mode === 'new' ? 'C’est parti' : 'Envoyer'} disabled={!text.trim() || replaying} onClick={submit}>
+            <span className="btn-label">{mode === 'new' ? 'C’est parti' : 'Envoyer'} </span><span aria-hidden="true">➜</span>
           </button>
         )}
         {mode === 'retouch' && !replaying && (
-          <button className="btn ghost" title="Range cette mission et repars de zéro (sinon, ton message continue la mission)" onClick={() => { sfx('click'); send({ t: 'new' }); }}>＋ Nouvelle demande</button>
+          <button className="btn ghost" aria-label="Nouvelle demande" title="Range cette mission et repars de zéro (sinon, ton message continue la mission)" onClick={() => { sfx('click'); send({ t: 'new' }); }}>＋<span className="btn-label"> Nouvelle demande</span></button>
         )}
       </div>
       {mode === 'new' && contextFrom && !replaying && (

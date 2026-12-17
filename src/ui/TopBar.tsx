@@ -30,6 +30,8 @@ const TOD_ICON: Record<Tod, string> = { auto: '🕒', day: '☀️', evening: '�
 const TOD_LABEL: Record<Tod, string> = { auto: 'Heure de ton Mac', day: 'Jour', evening: 'Soir', night: 'Nuit' };
 
 export function TopBar() {
+  // sur téléphone, les outils sont repliés derrière « Menu »
+  const [menu, setMenu] = useState(false);
   const mission = useOffice((s) => s.mission);
   const busySince = useOffice((s) => s.busySince);
   const workMs = useOffice((s) => s.workMs);
@@ -62,7 +64,7 @@ export function TopBar() {
   };
 
   return (
-    <header className="topbar">
+    <header className={`topbar ${menu ? 'menu-open' : ''}`}>
       <div className="brand">
         <Logo />
         <div>
@@ -101,7 +103,9 @@ export function TopBar() {
         </div>
       )}
 
-      <div className="tools">
+      <button className="menu-btn" aria-expanded={menu} aria-controls="topbar-tools" onClick={() => { sfx('click'); setMenu(!menu); }}>{menu ? '✕ Fermer' : '☰ Menu'}</button>
+
+      <div className="tools" id="topbar-tools">
         <span className="energy" title="Ton abonnement Claude : la part déjà utilisée sur 5 heures et sur la semaine (mesurée pendant les missions).">
           <span className="energy-label">Énergie</span>
           {([['5 h', quota?.fiveHour, quota?.resetsAt], ['Sem.', quota?.sevenDay, quota?.sevenDayResetsAt]] as const).map(([name, raw, resetsAt]) => {

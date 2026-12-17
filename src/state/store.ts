@@ -1,11 +1,12 @@
 // La mémoire du bureau, côté navigateur : la mission en cours, l'équipe, le plan, les rendus, ce que
 // dit Max. Chaque événement venu du pont est rangé ici, puis transmis au moteur du jeu (les robots).
+import { useEffect } from 'react';
 import { create } from 'zustand';
 import { countStats, emptyStats, normRole } from '../../shared/activity.ts';
 import { defaultSettings } from '../../shared/settings.ts';
 import { setPlaces } from '../engine/layout.ts';
 import { world } from '../engine/instance.ts';
-import type { BlockCause, MemInfo,
+import type { BlockCause, ConvLine, MemInfo,
   ActKind, ClaudeInfo, ClientMsg, FileInfo, MissionInfo, MissionStats, OfficeEvent, PlanItem, Quota, Role, ServerMsg, Settings, TeamEntry, TelegramStatus, VersionInfo, PauseInfo, RefreshInfo, ResumeWarn, ProjectInfo, AgentState, HistEntry, HistLine, CarnetInfo,
 } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
@@ -91,7 +92,8 @@ export type Modal =
   | { kind: 'preview'; missionId: string; file: string }
   | { kind: 'projects'; id?: string }
   | { kind: 'carnet'; projectId: string }
-  | { kind: 'telegram' };
+  | { kind: 'telegram' }
+  | { kind: 'conversation'; missionId: string; title?: string };
 
 interface S {
   connection: 'connecting' | 'live' | 'offline' | 'demo';
@@ -138,6 +140,12 @@ interface S {
   check: { name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string; at: number } | null;
   /** la mémoire de l'ordinateur (jauge à côté de l'énergie) */
   memory: MemInfo | null;
+  /** une fenêtre avec une saisie non enregistrée est ouverte (fermer demande « Abandonner les modifications ? ») */
+  dirtyForm: boolean;
+  /** les notes internes (interne/) de la demande, chargées quand on ouvre leur groupe */
+  internalFiles: { missionId: string; files: FileInfo[] } | null;
+  /** les conversations complètes des demandes (panneau « Conversation ») */
+  conversations: Record<string, { lines: ConvLine[]; since?: number; rebuilt?: boolean }>;
   /** les services injoignables, par projet (bandeau rouge) */
   services: Record<string, { projectId: string; name: string; down: string[]; canRestart: boolean; restarting?: boolean }>;
   workMs: number;
@@ -195,7 +203,7 @@ let feedId = 0;
 let toastId = 0;
 let lastActSound = 0;
 const MAX_ACTS = 80;
-const MAX_FEED = 160;
+const MAX_FEED = 400;
 
 export const useOffice = create<S>((set, get) => ({
   connection: 'connecting',
@@ -229,6 +237,9 @@ export const useOffice = create<S>((set, get) => ({
   busySince: null,
   check: null,
   memory: null,
+  dirtyForm: false,
+  internalFiles: null,
+  conversations: {},
   services: {},
   workMs: 0,
   showFinal: false,
@@ -310,6 +321,14 @@ export const useOffice = create<S>((set, get) => ({
       case 'memory':
         set({ memory: m.memory });
         break;
+      case 'internal_files':
+        set({ internalFiles: { missionId: m.missionId, files: m.files } });
+        break;
+      case 'conversation': {
+        const { t: _t, missionId, ...c } = m;
+        set({ conversations: { ...s.conversations, [missionId]: c } });
+        break;
+      }
       case 'services': {
         const { t: _t, ...x } = m;
         set({ services: { ...s.services, [m.projectId]: x } });
@@ -403,6 +422,8 @@ export const useOffice = create<S>((set, get) => ({
     }
     switch (ev.k) {
       case 'start': {
+        // le serveur a reçu ton message : son brouillon peut partir
+        if (live) drafts.ack(ev.text);
         const first = s.feed.length === 0;
         set({
           chef: { ...s.chef, say: '', typing: '', thinkingAt: at }, final: null, showFinal: false,
@@ -515,6 +536,8 @@ export const useOffice = create<S>((set, get) => ({
         break;
       }
       case 'error':
+        // pendant une pause café, le bureau garde ton message : il est bien reçu
+        if (live && /Je garde ton message/.test(ev.message)) drafts.ackAll();
         set({ feed: feed('Max', ev.message, 'error') });
         if (live) get().toast('error', ev.message);
         break;
@@ -539,3 +562,42 @@ export const useOffice = create<S>((set, get) => ({
 
 /** Les membres de l'équipe, dans l'ordre où ils sont arrivés. */
 export const teamList = (s: S) => s.order.map((id) => s.agents[id]).filter(Boolean);
+
+/** Une saisie non enregistrée dans une fenêtre ouverte : fermer la fenêtre demandera d'abord. */
+export function useDirty(dirty: boolean) {
+  useEffect(() => {
+    useOffice.setState({ dirtyForm: dirty });
+    return () => useOffice.setState({ dirtyForm: false });
+  }, [dirty]);
+}
+
+/** Fermer une fenêtre : si une saisie n'est pas enregistrée, on demande d'abord. */
+export function guardedClose(close: () => void) {
+  if (useOffice.getState().dirtyForm && !window.confirm('Abandonner les modifications ?')) return;
+  useOffice.setState({ dirtyForm: false });
+  close();
+}
+
+const DRAFT = 'bureau.draft.';
+const PENDING = 'bureau.pending.';
+/** Le brouillon d'une demande (survit à la fermeture, au changement de demande, au rechargement, au redémarrage). */
+export const drafts = {
+  get: (key: string) => { try { return localStorage.getItem(DRAFT + key) ?? ''; } catch { return ''; } },
+  set: (key: string, text: string) => { try { if (text) localStorage.setItem(DRAFT + key, text); else localStorage.removeItem(DRAFT + key); } catch { /* stockage plein ou interdit */ } },
+  /** envoyé, pas encore accusé par le serveur : gardé à part */
+  pending: (key: string, text: string) => { try { localStorage.setItem(PENDING + key, JSON.stringify({ text, at: Date.now() })); } catch { /* */ } },
+  getPending: (key: string): { text: string; at: number } | null => { try { return JSON.parse(localStorage.getItem(PENDING + key) ?? 'null'); } catch { return null; } },
+  dropPending: (key: string) => { try { localStorage.removeItem(PENDING + key); } catch { /* */ } },
+  ackAll: () => { try { for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k?.startsWith(PENDING)) localStorage.removeItem(k); } } catch { /* */ } },
+  /** le serveur a reçu ce texte (événement « start ») : les brouillons en attente qui correspondent sont effacés */
+  ack: (text: string) => {
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k?.startsWith(PENDING)) continue;
+        const p = JSON.parse(localStorage.getItem(k) ?? 'null') as { text: string } | null;
+        if (p && text.includes(p.text.trim())) localStorage.removeItem(k);
+      }
+    } catch { /* */ }
+  },
+};

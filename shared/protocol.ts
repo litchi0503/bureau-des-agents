@@ -83,6 +83,12 @@ export type BlockCause = 'permission' | 'command' | 'process' | 'memory' | 'serv
 /** La mémoire de l'ordinateur (Linux, WSL) : part utilisée en % (null si illisible), seuil réglé, pause en cours. */
 export interface MemInfo { pct: number | null; cap: number; paused: boolean; since?: number }
 
+/**
+ * Une ligne de conversation.jsonl (dossier de la demande) : un message complet de toi, de Max ou du bureau, son canal
+ * (bureau ou Telegram), ou le début d'une nouvelle séance de Max (kind: 'session'). images : les pièces jointes.
+ */
+export interface ConvLine { at: number; who: 'toi' | 'max' | 'bureau'; via: 'bureau' | 'telegram'; text: string; kind?: 'session'; images?: string[] }
+
 export type OfficeEvent =
   | { k: 'start'; text: string }
   | { k: 'init'; model: string; auth: string }
@@ -297,6 +303,10 @@ export type ClientMsg =
   | { t: 'start'; prompt: string; bypass?: boolean; projectId?: string; contextFrom?: string }
   /** rouvrir la séance d'une mission terminée (« Reprendre ») */
   | { t: 'resume'; missionId: string }
+  /** la conversation complète d'une demande (panneau « Conversation ») */
+  | { t: 'conversation'; missionId: string }
+  /** les notes internes (interne/) d'une demande, sur demande (elles ne sont pas suivies comme des rendus) */
+  | { t: 'internal_files'; missionId: string }
   /** « Relancer les services » : la commande de relance du projet (le clic vaut permission), puis une nouvelle vérification */
   | { t: 'services_restart'; projectId: string }
   | { t: 'say'; text: string }
@@ -337,7 +347,8 @@ export type ClientMsg =
   /** « Actualiser » : mesurer tout de suite la consommation réelle (et lever la pause si on est sous le plafond) */
   | { t: 'refresh_quota' }
   /** la réponse à l'avertissement avant une reprise coûteuse */
-  | { t: 'resume_choice'; missionId: string; choice: 'summary' | 'force' };
+  /** text : ton message, tel que tu l'as relu et peut-être modifié dans la fenêtre */
+  | { t: 'resume_choice'; missionId: string; choice: 'summary' | 'force'; text?: string };
 
 // ── Serveur → navigateur ──
 export type ServerMsg =
@@ -355,6 +366,9 @@ export type ServerMsg =
   | { t: 'quota'; quota: Quota }
   /** la mémoire de l'ordinateur : part utilisée (%), seuil de la pause, pause mémoire en cours */
   | { t: 'memory'; memory: MemInfo }
+  /** since : l'historique ne commence qu'à cette date (demande plus ancienne que conversation.jsonl) */
+  | { t: 'conversation'; missionId: string; lines: ConvLine[]; since?: number; rebuilt?: boolean }
+  | { t: 'internal_files'; missionId: string; files: FileInfo[] }
   /** les services injoignables d'un projet (vide : tout répond) ; restarting : la relance est en cours */
   | { t: 'services'; projectId: string; name: string; down: string[]; canRestart: boolean; restarting?: boolean }
   | { t: 'settings'; settings: Settings }

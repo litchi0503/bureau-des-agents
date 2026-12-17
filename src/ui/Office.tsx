@@ -163,8 +163,36 @@ export function Office() {
     wrap.current.style.cursor = 'pointer';
   };
   const onLeave = () => { if (tip.current) tip.current.style.opacity = '0'; hover.current = null; };
+  // Sur un écran tactile, pas de survol : un appui long montre l'infobulle (sans ouvrir la fenêtre)
+  const press = useRef<{ t: number; x: number; y: number; shown: boolean } | null>(null);
+  const onDown = (e: React.PointerEvent) => {
+    if (e.pointerType !== 'touch' || (e.target as HTMLElement).closest('.bubble.ask, .pastille')) return;
+    const at = { clientX: e.clientX, clientY: e.clientY };
+    const p = { t: 0, x: e.clientX, y: e.clientY, shown: false };
+    p.t = window.setTimeout(() => {
+      const h = hitAt(world, toWorld(at).x, toWorld(at).y);
+      const el = tip.current;
+      if (!h || !el || !wrap.current) return;
+      p.shown = true;
+      const r = wrap.current.getBoundingClientRect();
+      el.textContent = h.label;
+      el.style.opacity = '1';
+      el.style.transform = `translate(${Math.round(Math.min(at.clientX - r.left, r.width - 180))}px, ${Math.round(Math.max(0, at.clientY - r.top - 44))}px)`;
+      setTimeout(() => { if (tip.current) tip.current.style.opacity = '0'; }, 2500);
+    }, 500);
+    press.current = p;
+  };
+  const onUp = (e: React.PointerEvent) => {
+    const p = press.current;
+    if (!p) return;
+    if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > 12 || e.type === 'pointercancel') { clearTimeout(p.t); press.current = null; return; }
+    clearTimeout(p.t);
+    if (!p.shown) press.current = null;
+  };
   const onClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('.bubble.ask, .pastille')) return;
+    // l'appui long a montré l'infobulle : ce n'est pas un clic
+    if (press.current?.shown) { press.current = null; return; }
     const p = toWorld(e);
     const h = hitAt(world, p.x, p.y);
     if (h) interact(h);
@@ -177,7 +205,7 @@ export function Office() {
   };
 
   return (
-    <div className="office" ref={wrap} onPointerMove={onMove} onPointerLeave={onLeave} onClick={onClick} onWheel={onWheel} onDoubleClick={() => camera.wide(4)}>
+    <div className="office" ref={wrap} onPointerMove={(e) => { if (press.current && Math.hypot(e.clientX - press.current.x, e.clientY - press.current.y) > 12) { clearTimeout(press.current.t); press.current = null; } if (e.pointerType !== 'touch') onMove(e); }} onPointerLeave={onLeave} onPointerDown={onDown} onPointerUp={onUp} onPointerCancel={onUp} onContextMenu={(e) => { if (press.current) e.preventDefault(); }} onClick={onClick} onWheel={onWheel} onDoubleClick={() => camera.wide(4)}>
       <div className="office-frame" style={{ width: W * scale, height: H * scale }}>
         <div className="office-stage" ref={stage} style={{ width: W * scale, height: H * scale, ['--s' as string]: scale }}>
           <canvas ref={canvas} className="office-canvas" style={{ width: W * scale, height: H * scale }} />

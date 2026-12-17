@@ -12,7 +12,7 @@ import { appendFile, copyFile, mkdir, readdir, readFile, rename, stat, unlink, w
 import os from 'node:os';
 import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
-import type { AgentState, ClaudeInfo, MemInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
+import type { AgentState, ClaudeInfo, ConvLine, MemInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
 import { agentsJson, ALWAYS_ALLOWED, COMM_SKILLS_DIR, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
 import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
@@ -814,12 +814,13 @@ export class Bureau {
    * Ta réponse à l'avertissement : « Reprendre quand même » (la séance reprend, avec le message gardé), ou
    * « Nouvelle demande avec un résumé » (par défaut) : Max écrit un résumé de 30 lignes et la nouvelle demande part de là.
    */
-  async resumeChoice(choice: 'summary' | 'force', missionId?: string): Promise<string> {
+  async resumeChoice(choice: 'summary' | 'force', missionId?: string, edited?: string): Promise<string> {
     const p = this.pendingResume?.missionId === missionId || !missionId ? this.pendingResume : null;
     this.pendingResume = null;
     const m = this.mission(p?.missionId ?? missionId ?? '');
     if (!m) return 'Il n’y a plus rien à reprendre.';
-    const text = p?.text ?? '';
+    // le texte relu (et peut-être modifié) dans la fenêtre passe avant celui gardé
+    const text = edited !== undefined ? edited.trim() : p?.text ?? '';
     if (choice === 'force') {
       if (!(await this.resume(m.id, { force: true }))) return `Je ne peux plus reprendre « ${m.title} » (séance effacée).`;
       if (text) this.say(text, { force: true });
@@ -843,13 +844,24 @@ export class Bureau {
     const raw = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
     const out: string[] = [`# Ancienne séance : ${m.title}`, '', `Demande d’origine : ${m.prompt.replace(/\s+/g, ' ').slice(0, 1500)}`, ''];
     const flat = (t: string, n: number) => t.replace(/\s+/g, ' ').trim().slice(0, n);
+    // les échanges viennent de conversation.jsonl (en entier, avec le canal), l'équipe de l'enregistrement
+    const conv = await this.conversation(m.id).catch(() => ({ lines: [] as ConvLine[] }));
+    if (conv.lines.length) {
+      out.push('## Les échanges', '');
+      for (const l of conv.lines) {
+        if (l.kind === 'session') { out.push(`--- Nouvelle séance de Max (${new Date(l.at).toLocaleString('fr-FR')}) ---`); continue; }
+        const who = l.who === 'toi' ? 'Ton patron' : l.who === 'max' ? 'Max' : 'Le bureau';
+        out.push(`- ${who}${l.via === 'telegram' ? ' (par Telegram)' : ''} : ${l.text.trim()}`);
+      }
+      out.push('', '## L’équipe', '');
+    }
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       let l: Logged;
       try { l = JSON.parse(line) as Logged; } catch { continue; }
       const ev = l.ev;
-      if (ev.k === 'start') out.push(`- Ton patron : ${flat(ev.text, 600)}`);
-      else if (ev.k === 'say' && ev.who === 'chef') out.push(`- Max : ${flat(ev.text, 500)}`);
+      if (!conv.lines.length && ev.k === 'start') out.push(`- Ton patron : ${flat(ev.text, 600)}`);
+      else if (!conv.lines.length && ev.k === 'say' && ev.who === 'chef') out.push(`- Max : ${flat(ev.text, 500)}`);
       else if (ev.k === 'hire') out.push(`- Agent ${ev.name} (${ev.type}) : ${flat(ev.task, 80)}`);
       else if (ev.k === 'report') out.push(`  Rapport : ${flat(ev.text, 400)}`);
       else if (ev.k === 'end') out.push(`- Fin (${ev.ok ? 'terminée' : 'arrêtée'}).`);
@@ -1002,7 +1014,7 @@ export class Bureau {
     }
     const mapHint = brief?.diffSince ? ' (Étape 0 : la carte du projet date d’un ancien commit, mets-la à jour à partir du diff de tes consignes.)' : brief && !brief.map ? ' (Étape 0 : il n’y a pas encore de carte du projet.)' : '';
     const context = from ? `${contextOf(from, folder)}\n\n` : '';
-    this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}` : `${context}${text}`);
+    this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}` : `${context}${text}`, { convText: text });
   }
 
   /**
@@ -1010,7 +1022,7 @@ export class Bureau {
    * Une longue séance à reprendre (mission finie) : le message est gardé et le bureau demande d'abord ; on renvoie alors
    * la phrase de l'avertissement (pour Telegram).
    */
-  say(text: string, opts: { auto?: boolean; force?: boolean; via?: 'ui' | 'telegram' } = {}): string | void {
+  say(text: string, opts: { auto?: boolean; force?: boolean; via?: 'ui' | 'telegram'; convText?: string; from?: 'bureau'; images?: string[] } = {}): string | void {
     const cur = this.current;
     if (!cur) throw new Error('Lance d’abord une mission.');
     const clean = text.trim();
@@ -1060,6 +1072,7 @@ export class Bureau {
       this.broadcast({ t: 'mission', mission: cur.mission });
     }
     this.record(cur, { k: 'start', text: clean });
+    this.conv(cur, { at: Date.now(), who: opts.auto || opts.from === 'bureau' ? 'bureau' : 'toi', via: opts.via === 'telegram' ? 'telegram' : 'bureau', text: opts.convText ?? clean, ...(opts.images?.length ? { images: opts.images } : {}) });
     // les messages du bureau gardés pour Max (l'accès du projet a changé…)
     const notes = cur.notices.splice(0);
     const body = notes.length ? `${notes.map((n) => `[Message du bureau] ${n}`).join('\n')}\n\n${clean}` : clean;
@@ -1087,6 +1100,7 @@ export class Bureau {
     l.lastText = msg;
     l.byUser = byUser;
     this.record(cur, { k: 'note', who: 'chef', text: `Max repart à neuf (${why}) : nouvelle séance, à partir de etat.md.`, level: 'info' });
+    this.conv(cur, { at: Date.now(), who: 'bureau', via: 'bureau', text: `Nouvelle séance (${why})`, kind: 'session' });
     l.proc.send(msg);
   }
 
@@ -1106,6 +1120,44 @@ export class Bureau {
     cur.renewAsked = true;
     this.record(cur, { k: 'note', who: 'chef', text: `Étape suivante (${before} → ${step}) : Max écrit etat.md, puis repart dans une séance neuve.`, level: 'info' });
     l.proc.send(`[Message du bureau] Tu passes de l’étape « ${before} » à « ${step} ». Finis l’action en cours (attends les rapports des agents déjà lancés), écris etat.md, puis termine ton tour par la ligne seule [Étape terminée] : tu repartiras dans une séance neuve.`);
+  }
+
+  /** Une ligne de conversation.jsonl (dans l'ordre : une file d'écriture). */
+  private convChain: Promise<void> = Promise.resolve();
+  private conv(cur: Current, line: ConvLine) {
+    const file = path.join(cur.mission.folder, 'conversation.jsonl');
+    this.convChain = this.convChain.then(() => appendFile(file, JSON.stringify(line) + '\n')).catch(() => {});
+  }
+
+  /**
+   * La conversation d'une demande : conversation.jsonl ; pour une demande plus ancienne, reconstruite à partir de son
+   * enregistrement (tes messages et ceux de Max) ; sinon, « Historique disponible à partir du … ».
+   */
+  async conversation(missionId: string): Promise<{ lines: ConvLine[]; since?: number; rebuilt?: boolean }> {
+    const m = this.mission(missionId);
+    if (!m) throw new Error('Mission introuvable.');
+    await this.convChain;
+    const parse = (raw: string) => raw.split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l) as ConvLine]; } catch { return []; } });
+    const own = parse(await readFile(path.join(m.folder, 'conversation.jsonl'), 'utf8').catch(() => ''));
+    const rec = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
+    const first = own[0]?.at;
+    // ce qui précède conversation.jsonl, retrouvé dans l'enregistrement de la demande (les textes de Max y sont entiers)
+    const before: ConvLine[] = [];
+    for (const line of rec.split('\n')) {
+      if (!line.includes('"start"') && !line.includes('"say"')) continue;
+      try {
+        const { at, ev } = JSON.parse(line) as Logged;
+        if (first && at >= first - 500) break;
+        if (ev.k === 'start') {
+          const auto = /^(La pause café est finie|\[Message du bureau\]|.+ a planté sur « )/.test(ev.text);
+          before.push({ at, who: auto ? 'bureau' : 'toi', via: /\(réponse envoyée par Telegram\)/.test(ev.text) ? 'telegram' : 'bureau', text: ev.text.replace(/^\[Demande D-\d+\][^\n]*?\s(?=\S)/, '') });
+        } else if (ev.k === 'say' && ev.who === 'chef' && ev.text.trim()) before.push({ at, who: 'max', via: 'bureau', text: ev.text });
+      } catch { /* ligne abîmée */ }
+    }
+    const lines = [...before, ...own];
+    if (!lines.length) return { lines, since: m.createdAt ?? Date.now() };
+    const since = !before.length && first && m.createdAt && first - m.createdAt > 60_000 ? first : undefined;
+    return { lines, ...(since ? { since } : {}), ...(before.length ? { rebuilt: true } : {}) };
   }
 
   /** Le premier message d'une séance neuve : la demande, etat.md, le dernier message de Max, puis la suite. */
@@ -1187,7 +1239,11 @@ export class Bureau {
       if (sid) m.sessionId = sid;
       m.model = ev.model;
     }
-    if (ev.k === 'say' && ev.who === 'chef') cur.lastChefText = ev.text;
+    if (ev.k === 'say' && ev.who === 'chef') {
+      cur.lastChefText = ev.text;
+      // le message entier de Max, jamais tronqué (le résumé et etat.md en partent)
+      if (ev.text.trim()) this.conv(cur, { at: Date.now(), who: 'max', via: 'bureau', text: ev.text });
+    }
     // un agent qui s'arrête pendant une pause café (ou juste après) : mis en pause, pas planté
     if (ev.k === 'leave' && !ev.ok && !ev.end && this.pausing(cur)) ev = { ...ev, end: this.memPause ? 'memory' : 'paused' };
     countStats(m.stats, ev);
@@ -1465,6 +1521,8 @@ export class Bureau {
         const rel = String(name);
         // les notes internes des pôles (interne/) restent dans le dossier, sans être montrées comme des rendus
         if (rel.split(path.sep).some((p) => p.startsWith('.') || p === 'node_modules') || rel.split(path.sep)[0] === 'interne') return;
+        // la conversation et la mémoire de Max ne sont pas des rendus
+        if (rel === 'conversation.jsonl' || rel === 'etat.md') return;
         const prev = cur.fileTimers.get(rel);
         if (prev) clearTimeout(prev);
         cur.fileTimers.set(rel, setTimeout(() => { cur.fileTimers.delete(rel); void this.fileChanged(cur, rel); }, 350));
@@ -1874,7 +1932,7 @@ export class Bureau {
     this.record(cur, { k: 'note', who, text: auto ? 'Relance automatique (une fois).' : 'Relance demandée.', level: 'info' });
     const text = `${hire.name} (pôle ${ROLES[normRole(hire.role)].label}) a planté sur « ${hire.task} ». Relance-le une seule fois, avec la même mission (subagent_type ${hire.type}).`;
     if (cur.mission.status === 'working' && cur.live?.proc.alive) cur.live.proc.send(text);
-    else this.say(text);
+    else this.say(text, { from: 'bureau' });
   }
 
   /** Une alerte (Telegram, si relié et si la case est cochée dans l'onglet Suivi). */
@@ -2294,6 +2352,31 @@ export class Bureau {
     const target = path.resolve(m.folder, file);
     if (!target.startsWith(m.folder + path.sep) || !existsSync(target)) throw new Error('Ce fichier n’est pas dans le dossier de la mission.');
     return { m, target };
+  }
+
+  /** Les notes internes d'une demande (interne/), les plus récentes d'abord (1 000 au plus). */
+  async internalFiles(missionId: string): Promise<FileInfo[]> {
+    const { m } = this.inside(missionId);
+    const root = path.join(m.folder, 'interne');
+    const out: FileInfo[] = [];
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 4 || out.length >= 1000) return;
+      const items = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const it of items) {
+        if (it.name.startsWith('.')) continue;
+        const abs = path.join(dir, it.name);
+        if (it.isDirectory()) await walk(abs, depth + 1);
+        else if (it.isFile()) {
+          const st = await stat(abs).catch(() => null);
+          if (!st) continue;
+          const rel = path.relative(m.folder, abs).split(path.sep).join('/');
+          out.push({ path: rel, name: it.name, ext: path.extname(it.name).slice(1).toLowerCase(), size: st.size, at: st.mtimeMs, by: 'chef' });
+          if (out.length >= 1000) return;
+        }
+      }
+    };
+    await walk(root, 0);
+    return out.sort((a, b) => b.at - a.at);
   }
 
   /** Ouvre le dossier de la mission (ou un de ses fichiers) avec l'appli par défaut. */
