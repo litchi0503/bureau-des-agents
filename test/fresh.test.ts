@@ -503,5 +503,6 @@ test('Corrections 6 B14 : images jointes à la demande, liste pour Max, Max ne l
   const r2 = await b.onHook({ tool_name: 'Agent', tool_input: { subagent_type: 'designer', description: 'Vitrine', prompt }, tool_use_id: 'a1' });
   assert.equal(r2.exit, 2);
   assert.match(r2.stderr ?? '', /10 images jointes au plus par agent/);
-  b.stop();
+  b.close();
+  await new Promise((r) => setTimeout(r, 500));
 });
