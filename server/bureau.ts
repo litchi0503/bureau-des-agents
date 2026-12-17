@@ -29,6 +29,7 @@ import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpC
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
 import { memStep, memUsed, topProcs } from './memory.ts';
 import { detectServices, downServices } from './services.ts';
+import { deletionLabel, deletionTargets, trackedAmong } from './deletions.ts';
 import { isTestCheck, killable, LONG_LABEL, runCheck, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
 import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
@@ -1653,7 +1654,12 @@ export class Bureau {
         const v = classifyBash(cmd, await this.shellContext(cur));
         if (v.kind === 'deny') why = withHint(v.why, 'shell');
         else {
-          const asks = [...(git?.asks ?? []), ...(v.kind === 'ask' ? v.asks : [])].filter((a) => !cur.permKeys.has(a.key));
+          // supprimer (ou écraser) un fichier suivi par Git : la permission, avec la liste des fichiers
+          const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
+          const cwd = typeof p.cwd === 'string' && path.isAbsolute(p.cwd) ? p.cwd : proj?.path ?? cur.mission.folder;
+          const tracked = proj ? await trackedAmong(proj.path, cwd, deletionTargets(cmd, cwd)) : [];
+          const del = tracked.length ? [{ key: `rm-suivi:${tracked.sort().join(',')}`, label: deletionLabel(tracked) }] : [];
+          const asks = [...(git?.asks ?? []), ...del, ...(v.kind === 'ask' ? v.asks : [])].filter((a) => !cur.permKeys.has(a.key));
           if (asks.length) {
             const r = await this.askPermission(cur, who, cmd, asks);
             if (r === 'no') why = withHint(`Refusé par ton patron : ${asks.map((a) => a.label).join(' ; ')}.`, 'refused');

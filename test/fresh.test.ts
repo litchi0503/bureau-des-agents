@@ -369,3 +369,46 @@ test('Corrections 6 A6 : services injoignables, la demande attend ; « Relancer 
     assert.ok(msgs.some((m) => m.t === 'services' && m.down.length === 0));
   } finally { redis.close(); }
 });
+
+test('Corrections 6 A7 : supprimer ou écraser un fichier suivi par Git demande la permission ; un fichier non suivi reste libre', async () => {
+  const { b, msgs } = await office('suppressions');
+  const dir = path.join(root, 'depot-suppr');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(path.join(dir, 'src'), { recursive: true });
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+  g('init', '-q', '-b', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 't@example.invalid');
+  writeFileSync(path.join(dir, 'a.txt'), 'a'); writeFileSync(path.join(dir, 'src', 'x.ts'), 'x'); writeFileSync(path.join(dir, 'src', 'y.ts'), 'y');
+  g('add', '.'); g('commit', '-q', '-m', 'départ');
+  writeFileSync(path.join(dir, 'libre.txt'), 'pas suivi');
+  await b.addProject(dir);
+  const p = (await b.projectList())[0];
+  await b.updateProject(p.id, { chain: false, access: 'branch' });
+  await b.start('SILENCE au travail', { projectId: p.id });
+  await until(() => !!b.current?.live?.norm.started);
+  const evs = () => msgs.filter((m): m is Extract<ServerMsg, { t: 'ev' }> => m.t === 'ev').map((m) => m.ev);
+  const asks = () => evs().filter((e): e is Extract<OfficeEvent, { k: 'ask' }> => e.k === 'ask');
+  const bash = (command: string) => b.onHook({ tool_name: 'Bash', tool_input: { command }, cwd: dir });
+  // un fichier non suivi : libre
+  assert.notEqual((await bash('rm libre.txt')).exit, 2);
+  assert.equal(asks().length, 0);
+  // rm d'un fichier suivi : la permission, avec le fichier ; « non » refuse
+  const r1 = bash('rm -f a.txt');
+  await until(() => asks().length === 1);
+  assert.match(asks()[0].label, /^Supprimer un fichier suivi par Git : a\.txt$/);
+  b.answer(asks()[0].requestId, false);
+  assert.equal((await r1).exit, 2);
+  // un dossier : ses fichiers suivis ; « oui » laisse passer
+  const r2 = bash('rm -rf src');
+  await until(() => asks().length === 2);
+  assert.match(asks()[1].label, /^Supprimer 2 fichiers suivis par Git : src\/x\.ts, src\/y\.ts$/);
+  b.answer(asks()[1].requestId, true);
+  assert.notEqual((await r2).exit, 2);
+  // git rm et mv qui écrase
+  const r3 = bash('git rm a.txt'); await until(() => asks().length === 3); b.answer(asks()[2].requestId, false); await r3;
+  writeFileSync(path.join(dir, 'neuf.txt'), 'n');
+  const r4 = bash('mv neuf.txt a.txt'); await until(() => asks().length === 4);
+  assert.match(asks()[3].label, /a\.txt/);
+  b.answer(asks()[3].requestId, false); await r4;
+  b.stop();
+});
