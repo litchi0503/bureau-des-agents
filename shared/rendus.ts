@@ -7,7 +7,7 @@ const KIND_LABEL: Record<Kind, string> = { web: 'Pages web', doc: 'Documents', i
 const KIND_ORDER: Kind[] = ['web', 'doc', 'img', 'data', 'code', 'joint', 'other'];
 const IMG = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg']);
 export function kindOf(f: FileInfo): Kind {
-  if (f.path.startsWith('pieces-jointes/')) return 'joint';
+  if (f.path.startsWith('pieces-jointes/') || f.path === 'pieces-jointes.md') return 'joint';
   const e = f.ext.toLowerCase();
   if (['html', 'htm', 'css'].includes(e)) return 'web';
   if (['md', 'txt', 'pdf', 'docx', 'odt', 'rtf'].includes(e)) return 'doc';

@@ -14,6 +14,7 @@ import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
 import type { AgentState, ClaudeInfo, ConvLine, MemInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
+import { checkImages, citedImages, countAttached, imagesNote, MAX_IMAGES_PER_AGENT, saveImages, type ImageIn } from './attachments.ts';
 import { agentsJson, ALWAYS_ALLOWED, COMM_SKILLS_DIR, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
 import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
 import { checkReviewBash, checkReviewWrite } from './policy.ts';
@@ -62,6 +63,7 @@ sur toi, avec tes mots, comme si tu briefais de nouveaux collègues.
 - Range tout dans le dossier de la mission, avec des noms de fichiers clairs.
 - Un seul lancement de tests à la fois. Pour un test instable : ce fichier seulement, en séquence, 3 fois au plus.
 - Arrête tout serveur, navigateur ou processus que tu as lancé avant de rendre ton rapport.
+- Les images que je joins (dossier pieces-jointes/) : Max ne les ouvre pas, il les confie aux agents qui en ont besoin, 10 au plus par agent.
 `;
 
 const README = `# Le Bureau des agents
@@ -948,10 +950,13 @@ export class Bureau {
   private mission(id: string) { return this.state.missions.find((m) => m.id === id) ?? null; }
 
   // ── Une nouvelle mission ──
-  async start(prompt: string, opts: { bypass?: boolean; projectId?: string; contextFrom?: string; requestId?: string; digest?: string; title?: string } = {}) {
+  async start(prompt: string, opts: { bypass?: boolean; projectId?: string; contextFrom?: string; requestId?: string; digest?: string; title?: string; images?: ImageIn[]; via?: 'bureau' | 'telegram' } = {}) {
     const text = prompt.trim();
     const bypass = opts.bypass === true && this.settings.guard.allowBypass;
     if (!text) throw new Error('Dis à Max ce que tu veux.');
+    // les images jointes : vérifiées avant de créer la demande
+    const att = this.settings.attachments ?? { perMessage: 5, perRequest: 30 };
+    const imgs = opts.images?.length ? checkImages(opts.images, att.perMessage, att.perRequest, 0) : [];
     if (!this.claude) throw new Error('Claude Code n’est pas installé sur cet ordinateur.');
     // « Nouvelle demande avec le contexte » : même projet que la demande d'origine
     const from = opts.contextFrom ? this.mission(opts.contextFrom) : null;
@@ -1014,7 +1019,28 @@ export class Bureau {
     }
     const mapHint = brief?.diffSince ? ' (Étape 0 : la carte du projet date d’un ancien commit, mets-la à jour à partir du diff de tes consignes.)' : brief && !brief.map ? ' (Étape 0 : il n’y a pas encore de carte du projet.)' : '';
     const context = from ? `${contextOf(from, folder)}\n\n` : '';
-    this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}` : `${context}${text}`, { convText: text });
+    const saved = await saveImages(folder, imgs, opts.via ?? 'bureau');
+    const note = imagesNote(saved);
+    this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}${note}` : `${context}${text}${note}`, { convText: text, images: saved.map((x) => x.path), ...(opts.via === 'telegram' ? { via: 'telegram' as const } : {}) });
+  }
+
+  /** Des photos envoyées par Telegram : jointes à la demande en cours (ou à la dernière qui a posé une question). */
+  async photosFromTelegram(caption: string, images: ImageIn[]): Promise<string> {
+    if (!this.current) return 'Aucune demande en cours : écris d’abord /demande <projet> <texte>, puis renvoie la photo.';
+    const n = images.length;
+    const r = await this.sayWithImages(caption ? `${caption} (message envoyé par Telegram)` : '', images, 'telegram');
+    return typeof r === 'string' ? r : `${n > 1 ? `${n} images reçues` : 'Image reçue'}, transmise${n > 1 ? 's' : ''} à Max ✅`;
+  }
+
+  /** Un message avec des images jointes : elles sont rangées dans la demande, et Max reçoit leur liste. */
+  async sayWithImages(text: string, images: ImageIn[], via: 'ui' | 'telegram' = 'ui'): Promise<string | void> {
+    const cur = this.current;
+    if (!cur) throw new Error('Lance d’abord une mission.');
+    const att = this.settings.attachments ?? { perMessage: 5, perRequest: 30 };
+    const imgs = checkImages(images, att.perMessage, att.perRequest, countAttached(cur.mission.folder));
+    const saved = await saveImages(cur.mission.folder, imgs, via === 'telegram' ? 'telegram' : 'bureau');
+    const clean = text.trim() || (saved.length > 1 ? 'Voici des images.' : 'Voici une image.');
+    return this.say(clean + imagesNote(saved), { via, convText: clean, images: saved.map((x) => x.path) });
   }
 
   /**
@@ -1672,6 +1698,10 @@ export class Bureau {
     if ((tool === 'Agent' || tool === 'Task' || tool === 'Bash') && this.memPause) await this.memWait(cur, who, tool === 'Bash' ? 'sa commande' : 'd’appeler un agent');
     if ((tool === 'Agent' || tool === 'Task') && cur.servicesDown) return deny(`Services injoignables (${cur.servicesDown}) : pas de nouvel agent tant que ton patron ne les a pas relancés. Attends le message du bureau.`);
     if (tool === 'Agent' || tool === 'Task') return this.hookAgent(cur, input, String(p.tool_use_id ?? ''));
+    // les images jointes sont pour les agents : Max reçoit seulement leur liste
+    if (who === 'chef' && tool === 'Read' && /(^|[\\/])pieces-jointes[\\/][^\\/]+\.(jpe?g|png|webp)$/i.test(String(input.file_path ?? ''))) {
+      return deny('Les images jointes sont pour tes agents : confie-les à ceux qui en ont besoin (leur chemin dans le brief, 10 au plus par agent), sans les ouvrir toi-même.');
+    }
     let why: string | null = null;
     // un rappel ajouté au contexte de l'agent, sans bloquer l'appel (une commande longue sans redirection)
     let hint: string | null = null;
@@ -1798,6 +1828,9 @@ export class Bureau {
     const role = roleOfType(String(input.subagent_type ?? ''));
     if (role === 'renfort' || role === 'chef') return deny('Seuls les pôles du bureau peuvent être appelés : chercheur, designer, developpeur, relecteur, redacteur, communicant.');
     const pole = role;
+    // les images jointes : 10 au plus par agent
+    const imgs = citedImages(String(input.prompt ?? ''));
+    if (imgs.length > MAX_IMAGES_PER_AGENT) return deny(`${MAX_IMAGES_PER_AGENT} images jointes au plus par agent (ce brief en cite ${imgs.length}) : partage-les entre plusieurs agents.`);
     const s = this.settings;
     const conf = s.team[pole];
     const model = poleModel(s, pole, this.limited());

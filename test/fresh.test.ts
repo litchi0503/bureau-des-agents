@@ -476,3 +476,32 @@ test('Corrections 6 B13 : le texte relu dans la fenêtre de reprise remplace cel
   await until(() => !!b.current && b.current.mission.id !== m.id && b.current.mission.status === 'done', 15000);
   assert.match(sessionsText(), /répondre à ce message de ton patron : « TEXTE-RELU-ET-MODIFIE »/);
 });
+
+test('Corrections 6 B14 : images jointes à la demande, liste pour Max, Max ne les ouvre pas, 10 au plus par agent', async () => {
+  const { b } = await office('images');
+  const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(80)]).toString('base64');
+  await b.start('Refais la vitrine IMAGES', { images: [{ type: 'image/jpeg', data: jpg, caption: 'la vitrine actuelle' }] });
+  await until(() => b.current?.mission.status === 'done');
+  const m = b.current!.mission;
+  const files = readdirSync(path.join(m.folder, 'pieces-jointes'));
+  assert.equal(files.length, 1);
+  assert.match(readFileSync(path.join(m.folder, 'pieces-jointes.md'), 'utf8'), /la vitrine actuelle/);
+  assert.match(sessionsText(), /\[Pièces jointes\] Ton patron a joint 1 image, dans le dossier de la demande : pieces-jointes\/[\d-]+\.jpg \(« la vitrine actuelle »\)/);
+  const conv = await b.conversation(m.id);
+  const first = conv.lines.find((l) => l.who === 'toi')!;
+  assert.equal(first.text, 'Refais la vitrine IMAGES', 'ta demande sans la liste ajoutée pour Max');
+  assert.deepEqual(first.images, [`pieces-jointes/${files[0]}`]);
+  // un mauvais format : refusé avant de créer la demande
+  await assert.rejects(b.start('Autre', { images: [{ type: 'image/jpeg', data: Buffer.from('texte').toString('base64') }] }), /format/);
+  // le hook : Max n'ouvre pas les images ; un brief qui en cite 11 est refusé
+  b.say('Encore une retouche AGENT');
+  await until(() => !!b.current?.live && b.current.mission.status === 'working');
+  const r1 = await b.onHook({ tool_name: 'Read', tool_input: { file_path: path.join(m.folder, 'pieces-jointes', files[0]) }, tool_use_id: 'r1' });
+  assert.equal(r1.exit, 2);
+  assert.match(r1.stderr ?? '', /pour tes agents/);
+  const prompt = Array.from({ length: 11 }, (_, i) => `pieces-jointes/2026-12-17-${i + 1}.jpg`).join(' ');
+  const r2 = await b.onHook({ tool_name: 'Agent', tool_input: { subagent_type: 'designer', description: 'Vitrine', prompt }, tool_use_id: 'a1' });
+  assert.equal(r2.exit, 2);
+  assert.match(r2.stderr ?? '', /10 images jointes au plus par agent/);
+  b.stop();
+});

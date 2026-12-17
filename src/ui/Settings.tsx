@@ -6,7 +6,7 @@ import { POLES, ROLES } from '../../shared/activity.ts';
 import type { Pole, Quota } from '../../shared/protocol.ts';
 import {
   EFFORTS, MODELS, PRESET_TEAMS, PRESETS, presetOf, cloneTeam, type AlertSettings, type ModelId, type Settings,
-  COMPACT_STEPS, DEFAULT_COMPACT,
+  COMPACT_STEPS, DEFAULT_COMPACT, ATTACH_PER_MESSAGE, ATTACH_PER_REQUEST, DEFAULT_ATTACH,
 } from '../../shared/settings.ts';
 import { applySound } from '../audio/sound.ts';
 import { sfx } from '../audio/sfx.ts';
@@ -230,6 +230,14 @@ function FollowTab({ draft, setDraft }: TabProps) {
           <option value="warn">M’avertir seulement</option>
           <option value="stop">Arrêter la demande</option>
         </select>
+      </div>
+      <h4 className="set-sec">Images jointes</h4>
+      <div className="inline">
+        <span>Au plus</span>
+        <select aria-label="Images par message" value={draft.attachments?.perMessage ?? DEFAULT_ATTACH.perMessage} onChange={(e) => setDraft({ ...draft, attachments: { ...(draft.attachments ?? DEFAULT_ATTACH), perMessage: Number(e.target.value) } })}>{ATTACH_PER_MESSAGE.map((n) => <option key={n} value={n}>{n}</option>)}</select>
+        <span>par message et</span>
+        <select aria-label="Images par demande" value={draft.attachments?.perRequest ?? DEFAULT_ATTACH.perRequest} onChange={(e) => setDraft({ ...draft, attachments: { ...(draft.attachments ?? DEFAULT_ATTACH), perRequest: Number(e.target.value) } })}>{ATTACH_PER_REQUEST.map((n) => <option key={n} value={n}>{n}</option>)}</select>
+        <span>par demande. Max les confie à ses agents, 10 au plus par agent.</span>
       </div>
       <h4 className="set-sec">Alertes Telegram {!linked && <span className="muted small">(relie d’abord Telegram : icône en haut)</span>}</h4>
       <div className="alerts-grid">

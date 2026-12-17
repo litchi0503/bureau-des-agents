@@ -5,6 +5,7 @@
 //   node server/index.ts            le bureau sur http://localhost:4848
 //   node server/index.ts --open     … et l'ouvre dans le navigateur
 //   node server/index.ts --dev      seulement le pont (le bureau est servi par Vite, port 5174)
+import type { ImageIn } from './attachments.ts';
 import { existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -69,6 +70,7 @@ const telegram = new Telegram({
     // 1A 2B, OK, KO : la réponse va à la mission qui a posé la question, même terminée
     return bureau.replyFromTelegram(text, r.kind === 'ok' || r.kind === 'ko' || r.kind === 'answers');
   },
+  onPhotos: (caption, images) => bureau.photosFromTelegram(caption, images).then((r) => (r ? html(r) : r)),
   onDemande: (project, text) => bureau.remoteDemande(project, text),
   onStatus: () => bureau.statusText(),
   onStop: () => { bureau.stop(); return 'J’arrête l’équipe. ⏹'; },
@@ -148,7 +150,8 @@ async function preview(url: URL, res: http.ServerResponse) {
 // ── La connexion avec le bureau ──
 // Seul le bureau lui-même peut se connecter (et, en développement, la page servie par Vite).
 const allowedOrigins = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`, ...(DEV ? [`http://localhost:${DEV_PORT}`, `http://127.0.0.1:${DEV_PORT}`] : []), ...BUREAU_ORIGINS]);
-const wss = new WebSocketServer({ noServer: true, maxPayload: 1_000_000 });
+// les images jointes (5 par message, réduites par le navigateur) passent par le WebSocket
+const wss = new WebSocketServer({ noServer: true, maxPayload: 40_000_000 });
 
 server.on('upgrade', (req, socket, head) => {
   const origin = req.headers.origin ?? '';
@@ -178,11 +181,13 @@ wss.on('connection', (ws) => {
 });
 
 const str = (v: unknown, max = 20000) => (typeof v === 'string' ? v.slice(0, max) : '');
+/** les images jointes envoyées par le navigateur (le bureau revérifie format, nombre et poids) */
+const images = (v: unknown): ImageIn[] => (Array.isArray(v) ? v.slice(0, 20).filter((x) => x && typeof x === 'object').map((x) => ({ type: str(x.type, 40), data: str(x.data, 21_000_000), caption: str(x.caption, 300), name: str(x.name, 200) })) : []);
 
 async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
   switch (m.t) {
     case 'start':
-      await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined });
+      await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined, images: images(m.images) });
       break;
     case 'internal_files': {
       const missionId = str(m.missionId, 40);
@@ -207,9 +212,12 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
     case 'refresh_quota':
       send({ t: 'toast', kind: 'info', text: await bureau.refreshQuota() });
       break;
-    case 'say':
-      bureau.say(str(m.text));
+    case 'say': {
+      const imgs = images(m.images);
+      if (imgs.length) await bureau.sayWithImages(str(m.text), imgs);
+      else bureau.say(str(m.text));
       break;
+    }
     case 'stop':
       bureau.stop();
       break;

@@ -87,6 +87,9 @@ export interface MemInfo { pct: number | null; cap: number; paused: boolean; sin
  * Une ligne de conversation.jsonl (dossier de la demande) : un message complet de toi, de Max ou du bureau, son canal
  * (bureau ou Telegram), ou le début d'une nouvelle séance de Max (kind: 'session'). images : les pièces jointes.
  */
+/** Une image jointe, réduite par le navigateur (1 568 px au plus, JPEG ou PNG, sans métadonnées), en base64. */
+export interface ImageOut { type: 'image/jpeg' | 'image/png'; data: string; caption?: string; name?: string }
+
 export interface ConvLine { at: number; who: 'toi' | 'max' | 'bureau'; via: 'bureau' | 'telegram'; text: string; kind?: 'session'; images?: string[] }
 
 export type OfficeEvent =
@@ -300,7 +303,7 @@ export interface TelegramStatus { linked: boolean; step: 'none' | 'token' | 'sta
 
 // ── Navigateur → serveur ──
 export type ClientMsg =
-  | { t: 'start'; prompt: string; bypass?: boolean; projectId?: string; contextFrom?: string }
+  | { t: 'start'; prompt: string; bypass?: boolean; projectId?: string; contextFrom?: string; images?: ImageOut[] }
   /** rouvrir la séance d'une mission terminée (« Reprendre ») */
   | { t: 'resume'; missionId: string }
   /** la conversation complète d'une demande (panneau « Conversation ») */
@@ -309,7 +312,7 @@ export type ClientMsg =
   | { t: 'internal_files'; missionId: string }
   /** « Relancer les services » : la commande de relance du projet (le clic vaut permission), puis une nouvelle vérification */
   | { t: 'services_restart'; projectId: string }
-  | { t: 'say'; text: string }
+  | { t: 'say'; text: string; images?: ImageOut[] }
   | { t: 'stop' }
   /** scope : « Oui pour cette demande » (les permissions demandées par le bureau) */
   | { t: 'answer'; requestId: string; allow: boolean; scope?: 'once' | 'request' }

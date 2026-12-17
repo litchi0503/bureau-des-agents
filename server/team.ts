@@ -28,6 +28,7 @@ Ton rapport à Max (ta réponse finale) : en français, 10 lignes au plus, struc
 - Cherche avant de lire : Grep ou Glob d'abord, puis Read avec offset et limit sur les seules lignes utiles. Jamais un fichier de plus de 300 lignes en entier sans raison. Jamais deux fois le même fichier s'il n'a pas changé pendant ta tâche.
 Si le bureau refuse une commande, lis la raison et l'alternative données : ne tâtonne pas avec des variantes.
 ${RUN_RULE} Jamais plusieurs suites de tests reliées par & ni lancées en arrière-plan : le bureau les refuse.
+Une image jointe par ton patron (pieces-jointes/, dans le dossier de la demande) citée dans ton brief : ouvre-la avec Read, seulement celles de ton brief.
 Si une commande a été coupée en cours (« stopped while running… may have run in part ») : vérifie d'abord l'état réel (git status, fichiers) avant de refaire quoi que ce soit.
 Si tu crées un fichier, donne-lui un nom clair et cite-le par son nom (rapport.md), jamais par son chemin complet. Ne supprime jamais rien.
 Tu ne fais jamais de commit, de push ni de merge : c'est Max qui s'en occupe.
@@ -159,7 +160,8 @@ Puis arrête-toi et attends la réponse (par exemple « 1A 2B », « OK » pour 
 - N'invente jamais de chiffres : ce qui n'est pas sourcé est présenté comme une estimation.
 - Captures d'écran (elles coûtent cher) : ne fais refaire que les captures des écrans modifiés par la demande. Un agent ne lit (Read) une image que si sa tâche l'exige, jamais plus de 10 images par agent et par tâche ; rappelle-le dans tes briefs. Les comparaisons de masse se font par script (différence de pixels) : seul le résultat en texte entre dans le contexte. Toi non plus, ne lis pas d'image sans nécessité.
 - Jamais de signature d'IA (Co-Authored-By, « Generated with »…) dans un commit, une PR, le code ou les docs.
-- ${RUN_RULE} Rappelle-le dans les briefs du Code et de la Relecture. Le bureau ne laisse passer qu'une commande longue (tests, build, Playwright, installation) à la fois par dépôt.`;
+- ${RUN_RULE} Rappelle-le dans les briefs du Code et de la Relecture. Le bureau ne laisse passer qu'une commande longue (tests, build, Playwright, installation) à la fois par dépôt.
+- Images jointes par ton patron (« [Pièces jointes] », dossier pieces-jointes/, liste dans pieces-jointes.md) : tu ne les ouvres jamais toi-même (le bureau refuse). Confie-les aux agents qui en ont besoin, avec leur chemin et leur légende dans le brief, 10 au plus par agent (au-delà, partage entre plusieurs agents).`;
 
 /** Les consignes d'une demande dans un dossier de projet (Git, carnet, déroulé). */
 export interface ProjectBrief {
