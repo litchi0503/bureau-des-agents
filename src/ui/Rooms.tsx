@@ -13,7 +13,7 @@ import type { PlanItem, Role } from '../../shared/protocol.ts';
 import { jukebox, TRACKS } from '../audio/music.ts';
 import { sfx } from '../audio/sfx.ts';
 import { world } from '../engine/instance.ts';
-import { savePref, teamList, useOffice, type ActView, type Tod } from '../state/store.ts';
+import { savePref, teamList, useOffice, type ActView, type AgentView, type Tod } from '../state/store.ts';
 import { useShallow } from 'zustand/react/shallow';
 import { fileIcon, fmtClock, fmtDate, fmtDuration, fmtSize, plural, readable, tilde } from './format.ts';
 import { party } from './interact.ts';
@@ -41,6 +41,19 @@ function Shell({ title, sub, wide, children, onClose }: { title: React.ReactNode
 }
 
 /** Les fenêtres du bureau (une seule ouverte à la fois). */
+/** L'état d'un agent dans un tableau : rendu, en pause, interrompu, repris par un autre (lien vers sa fiche), pas fini. */
+function WhoState({ a, live }: { a: AgentView; live?: boolean }) {
+  if (a.replacedBy) {
+    const by = a.replacedBy;
+    const open = (e: { stopPropagation: () => void }) => { e.stopPropagation(); sfx('open'); useOffice.setState({ modal: { kind: 'agent', id: by.id } }); };
+    return <span className="who-link" role="link" tabIndex={0} onClick={open} onKeyDown={(e) => { if (e.key === 'Enter') open(e); }}>⏸ repris par {by.name}</span>;
+  }
+  if (a.status === 'done') return <>✓ rapport rendu</>;
+  if (a.status === 'reporting') return <>📄 rend son rapport</>;
+  if (a.status === 'failed') return <>{a.end === 'paused' ? '☕ pause café' : a.end === 'interrupted' ? '⏸ interrompu' : '✕ pas fini'}</>;
+  return <>{live && a.act ? a.act.label : '… au travail'}</>;
+}
+
 export function Rooms() {
   const modal = useOffice((s) => s.modal);
   if (!modal) return null;
@@ -245,7 +258,7 @@ function BoardRoom() {
                 <Avatar role={a.role} size={26} />
                 <b>{a.name}</b>
                 <span className="who-task">{a.task}</span>
-                <span className="who-state">{a.status === 'done' ? '✓ rapport rendu' : a.status === 'failed' ? '✕ pas fini' : a.status === 'reporting' ? '📄 rend son rapport' : '… au travail'}</span>
+                <span className="who-state"><WhoState a={a} /></span>
               </button>
             ))}
           </div>
@@ -395,7 +408,7 @@ function TeamRoom({ role }: { role?: Role }) {
               <Avatar role={a.role} size={26} />
               <b>{a.name}</b>
               <span className="who-task">{ROLES[a.role].icon} {a.task}</span>
-              <span className="who-state">{a.status === 'done' ? '✓ rapport rendu' : a.status === 'failed' ? '✕ pas fini' : a.act ? a.act.label : '… au travail'}</span>
+              <span className="who-state"><WhoState a={a} live /></span>
             </button>
           ))}
         </div>
@@ -441,7 +454,7 @@ function TeamHistory() {
               <Avatar role={e.role} size={22} />
               <b>{e.name}</b>
               <span>{ROLES[e.role]?.label} · {e.task}<small>{e.missionTitle} · {fmtDate(e.at)}{e.model ? ` · ${modelLabel(e.model)}` : ''}{e.switched ? ` (bascule ${e.switched})` : ''}</small></span>
-              <em className={`st-${e.status}`}>{e.status === 'done' ? '✓ Terminé' : e.status === 'crashed' ? '✕ Planté' : e.status === 'interrupted' ? '⏸ Interrompu' : '… en cours'}{e.ms ? ` · ${fmtDuration(e.ms)}` : ''}</em>
+              <em className={`st-${e.status}`}>{e.replacedBy ? `⏸ Repris par ${e.replacedBy.name}` : e.status === 'done' ? '✓ Terminé' : e.status === 'crashed' ? '✕ Planté' : e.status === 'interrupted' ? '⏸ Interrompu' : e.status === 'paused' ? '☕ Mis en pause' : '… en cours'}{e.ms ? ` · ${fmtDuration(e.ms)}` : ''}</em>
             </button>
           ))}
           <div className="row pager">

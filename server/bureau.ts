@@ -12,7 +12,7 @@ import { appendFile, copyFile, mkdir, readdir, readFile, rename, stat, unlink, w
 import os from 'node:os';
 import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
-import type { AgentState, ClaudeInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
+import type { AgentState, ClaudeInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
 import { agentsJson, ALWAYS_ALLOWED, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
 import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
@@ -114,7 +114,22 @@ function whenFr(ms: number): string {
 }
 
 /** Garde-fous pour ne pas vider l'abonnement : plafond de l'énergie 5 h, et part maximale d'une mission. */
-const PAUSE_RESUME_TEXT = 'La pause café est finie : l’énergie est rechargée. Reprends exactement là où l’équipe s’était arrêtée, sans refaire ce qui est déjà fait, et mène la mission à son terme.';
+const PAUSE_RESUME_TEXT = 'La pause café est finie : l’énergie est rechargée. Reprends exactement là où l’équipe s’était arrêtée, sans refaire ce qui est déjà fait, et mène la mission à son terme. Une commande a pu être coupée en cours d’exécution (« stopped while running… may have run in part ») : avant de refaire quoi que ce soit, fais vérifier l’état réel (git status, git diff, fichiers déjà écrits), et rappelle-le dans le brief de l’agent qui reprend la tâche.';
+/** ajouté au brief d'un agent qui reprend la tâche d'un agent arrêté (pause café, plantage, interruption) */
+const TAKEOVER_TEXT = '\n\n[Message du bureau] Tu reprends la tâche d’un agent arrêté en cours de route : une de ses commandes a pu s’exécuter en partie. Avant de refaire quoi que ce soit, vérifie l’état réel (git status, git diff, les fichiers déjà écrits), puis continue à partir de là.';
+/** après le début d'une pause café, un agent qui s'arrête est « mis en pause », jamais « planté » (pendant ce délai) */
+const PAUSE_GRACE_MS = 3 * 60_000;
+/** deux tâches se ressemblent (même lot, mêmes mots) : la seconde reprend la première */
+export function sameTask(a: string, b: string): boolean {
+  const norm = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 1);
+  const x = norm(a), y = norm(b);
+  if (!x.length || !y.length) return false;
+  if (x.join(' ') === y.join(' ')) return true;
+  const lot = (w: string[]) => w.join(' ').match(/\blot ([a-z0-9]+)/)?.[1];
+  if (lot(x) && lot(x) === lot(y)) return true;
+  const inter = x.filter((w) => y.includes(w)).length;
+  return inter / new Set([...x, ...y]).size >= 0.5;
+}
 /** au-delà, un fichier n'est pas gardé en version (vidéos, gros exports) */
 const MAX_VERSION_SIZE = 5_000_000;
 const MAX_VERSIONS = 30;
@@ -196,6 +211,10 @@ interface Current {
   openActs: Map<string, { who: string; tool: string; detail: string; at: number }>;
   /** l'étape de la demande lue dans le carnet (pour voir Max passer à la suivante) */
   step?: string;
+  /** le début de la dernière pause café de cette demande (ms) */
+  pausedAt?: number;
+  /** les agents partis sans finir (planté, pause, interruption), pas encore repris par un autre */
+  unfinished: Map<string, { role: Role; task: string; name: string }>;
 }
 
 /** Un message gardé le temps que tu choisisses : reprendre une longue séance, ou repartir d'un résumé. */
@@ -205,7 +224,7 @@ function newCurrent(mission: MissionInfo, extra: Partial<Current> = {}): Current
   return {
     mission, log: [], live: null, names: new Set(), watcher: null, fileTimers: new Map(), idleTimer: null,
     busySince: null, stopAsked: false, lastChefText: '', slots: new Map(), waiters: [], models: new Map(),
-    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), ...extra,
+    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), unfinished: new Map(), ...extra,
   };
 }
 
@@ -402,6 +421,7 @@ export class Bureau {
   /** La pause café : on note où reprendre, on arrête l'équipe, et la reprise se fera toute seule (même après un redémarrage). */
   private startPause(cur: Current, resumeAt: number, message: string) {
     if (this.state.pause?.missionId === cur.mission.id && cur.mission.status !== 'working') return;
+    cur.pausedAt = Date.now();
     this.record(cur, { k: 'error', message });
     this.record(cur, { k: 'state', who: 'chef', state: 'pause', reason: message });
     this.state.pause = { missionId: cur.mission.id, resumeAt, text: PAUSE_RESUME_TEXT };
@@ -583,6 +603,11 @@ export class Bureau {
     if (usage && usage.tokens > (m.contextTokens ?? 0)) m.contextTokens = usage.tokens;
     const step = proj && brief ? parseBacklog(await readFile(this.carnetFile(proj).abs, 'utf8').catch(() => ''))?.find((r) => r.id === requestId)?.step : undefined;
     const cur = newCurrent(m, { log, names, lastChefText: m.final ?? '', quotaBase: this.weekUsed(), brief, ...(step ? { step } : {}) });
+    // les agents partis sans finir (pause café, plantage, interruption) : un nouvel agent sur la même tâche les « reprend »
+    for (const { ev } of log) {
+      if (ev.k === 'leave' && !ev.ok) { const h = this.hireOf(cur, ev.who); if (h) cur.unfinished.set(ev.who, { role: normRole(h.role), task: h.task, name: h.name }); }
+      if (ev.k === 'replaced') cur.unfinished.delete(ev.who);
+    }
     this.current = cur;
     this.watch(cur);
     this.broadcast({ t: 'mission', mission: m });
@@ -1023,6 +1048,8 @@ export class Bureau {
       m.model = ev.model;
     }
     if (ev.k === 'say' && ev.who === 'chef') cur.lastChefText = ev.text;
+    // un agent qui s'arrête pendant une pause café (ou juste après) : mis en pause, pas planté
+    if (ev.k === 'leave' && !ev.ok && !ev.end && this.pausing(cur)) ev = { ...ev, end: 'paused' };
     countStats(m.stats, ev);
     if (ev.k === 'act') cur.openActs.set(ev.id, { who: ev.who, tool: ev.tool, detail: ev.detail, at: Date.now() });
     if (ev.k === 'act_done') {
@@ -1032,9 +1059,18 @@ export class Bureau {
       if (a && a.who === 'chef' && (a.tool === 'Write' || a.tool === 'Edit' || a.tool === 'MultiEdit') && cur.brief && path.basename(a.detail) === path.basename(cur.brief.backlog)) void this.stepCheck(cur);
     }
     this.record(cur, ev);
+    // Max confie à nouveau la tâche d'un agent arrêté : l'ancien est « repris par » le nouveau
+    if (ev.k === 'hire') {
+      const role = normRole(ev.role);
+      const old = [...cur.unfinished.entries()].reverse().find(([, u]) => u.role === role && sameTask(u.task, ev.task));
+      if (old) { cur.unfinished.delete(old[0]); this.record(cur, { k: 'replaced', who: old[0], by: ev.id, byName: ev.name }); }
+    }
     if (ev.k === 'usage') this.onUsage(cur, ev);
     if (ev.k === 'leave') {
       this.releaseSlot(cur, ev.who);
+      // pendant une pause café (ou juste après un refus pour plafond) : « Pause café », jamais « Planté »
+      if (!ev.ok && ev.end === 'paused') { cur.states.set(ev.who, 'pause'); return; }
+      if (!ev.ok && ev.end === 'interrupted') { cur.states.set(ev.who, 'interrupted'); return; }
       cur.states.set(ev.who, ev.ok ? 'done' : 'crashed');
       if (!ev.ok) {
         // la raison : ce que l'agent (ou Claude Code) a rendu en dernier, s'il y a quelque chose
@@ -1102,8 +1138,19 @@ export class Bureau {
     return true;
   }
 
+  /** Une pause café est en cours pour cette demande, ou vient de commencer : un arrêt n'est pas un plantage. */
+  private pausing(cur: Current): boolean {
+    return this.state.pause?.missionId === cur.mission.id || (!!cur.pausedAt && Date.now() - cur.pausedAt < PAUSE_GRACE_MS);
+  }
+
+  private hireOf(cur: Current, id: string) {
+    const ev = cur.log.find((l) => l.ev.k === 'hire' && l.ev.id === id)?.ev;
+    return ev && ev.k === 'hire' ? ev : null;
+  }
+
   /** Max a planté : selon le réglage, on relance sa séance une fois (elle reprend où elle en était). */
   private chefCrashed(cur: Current, reason: string): boolean {
+    if (this.pausing(cur)) return false;
     this.record(cur, { k: 'state', who: 'chef', state: 'crashed', reason });
     this.notify('crash', `Max a planté : ${reason}`);
     const policy = this.settings.follow.onCrash;
@@ -1121,7 +1168,7 @@ export class Bureau {
     const old = cur.live;
     if (old) {
       old.stopping = true;
-      for (const id of old.norm.present) { this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0 }); this.releaseSlot(cur, id); }
+      for (const id of old.norm.present) { this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, end: this.pausing(cur) ? 'paused' : 'interrupted' }); this.releaseSlot(cur, id); }
       old.norm.present.clear();
       cur.live = null;
       old.proc.kill();
@@ -1139,7 +1186,7 @@ export class Bureau {
     // ceux qui travaillaient encore (mission arrêtée, erreur) quittent leur poste
     const present = cur.live?.norm.present;
     if (present?.size) {
-      for (const id of present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0 });
+      for (const id of present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: 'paused' as const } : stopped ? { end: 'interrupted' as const } : {}) });
       present.clear();
     }
     for (const id of [...cur.slots.values()].flatMap((x) => [...x])) this.releaseSlot(cur, id);
@@ -1231,7 +1278,7 @@ export class Bureau {
       const message = reason ?? 'Claude Code s’est arrêté.';
       if (!cur.stopAsked) this.record(cur, { k: 'error', message });
       // les membres de l'équipe encore présents s'en vont
-      for (const id of l.norm.present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0 });
+      for (const id of l.norm.present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: 'paused' as const } : cur.stopAsked ? { end: 'interrupted' as const } : {}) });
       l.norm.present.clear();
       cur.live = l; // le temps de ranger les demandes ouvertes
       this.finish(cur, false, cur.lastChefText, 0, cur.stopAsked);
@@ -1243,6 +1290,8 @@ export class Bureau {
     const at = Date.now();
     this.broadcast({ t: 'ev', missionId: cur.mission.id, at, ev });
     if (ev.k === 'typing') return; // trop bavard pour l'enregistrement
+    // un agent parti sans finir (planté, pause café, interruption) : un nouvel agent sur la même tâche le « reprend »
+    if (ev.k === 'leave' && !ev.ok) { const h = this.hireOf(cur, ev.who); if (h) cur.unfinished.set(ev.who, { role: normRole(h.role), task: h.task, name: h.name }); }
     cur.log.push({ at, ev });
     if (cur.log.length > MAX_LOG) cur.log.splice(0, cur.log.length - MAX_LOG);
     void appendFile(path.join(this.recDir, `${cur.mission.id}.jsonl`), JSON.stringify({ at, ev }) + '\n').catch(() => {});
@@ -1534,6 +1583,9 @@ export class Bureau {
     const finalModel = small ? asked : model;
     const effort = small ? (asked === 'haiku' ? String(input.effort ?? 'low') : String(input.effort ?? conf.effort)) : conf.effort;
     cur.models.set(id, finalModel);
+    // la tâche d'un agent arrêté en cours de route : le nouvel agent vérifie d'abord l'état réel
+    const takeover = [...cur.unfinished.values()].some((u) => u.role === pole && sameTask(u.task, String(input.description ?? '')));
+    if (takeover && typeof input.prompt === 'string' && !input.prompt.includes(TAKEOVER_TEXT.trim())) input.prompt = `${input.prompt}${TAKEOVER_TEXT}`;
     this.record(cur, { k: 'model', who: id, model: finalModel, effort, ...(!small && model !== conf.model ? { from: conf.model, reason: `quota de ${modelLabel(conf.model)} plein` } : {}) });
     return {
       exit: 0,
@@ -1571,6 +1623,8 @@ export class Bureau {
 
   /** Un agent a planté : selon le réglage, on le fait relancer une fois, on prévient, ou on arrête la demande. */
   private onAgentCrash(cur: Current, who: string, reason: string) {
+    // pendant une pause café : pas de « planté », pas de relance, pas d'alerte (seule l'alerte de pause part)
+    if (this.pausing(cur)) { cur.states.set(who, 'pause'); this.record(cur, { k: 'state', who, state: 'pause', reason: 'Mis en pause par le garde-fou' }); return; }
     const policy = this.settings.follow.onCrash;
     const name = cur.log.find((l) => l.ev.k === 'hire' && l.ev.id === who)?.ev as { name?: string; role?: string } | undefined;
     const label = name?.name ?? (who === 'chef' ? 'Max' : 'Un agent');

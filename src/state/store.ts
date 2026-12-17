@@ -30,6 +30,10 @@ export interface AgentView {
   leftAt?: number;
   tokens: number;
   tools: number;
+  /** parti sans finir : mis en pause par le garde-fou, ou interrompu (pas planté) */
+  end?: 'paused' | 'interrupted';
+  /** sa tâche a été confiée à un autre agent */
+  replacedBy?: { id: string; name: string };
 }
 
 /** Le suivi d'un agent (ou de Max) : son état noté par le bureau, sa frise, son modèle. */
@@ -362,7 +366,7 @@ export const useOffice = create<S>((set, get) => ({
         } else if (ev.k === 'model') { t.model = ev.model; t.effort = ev.effort; if (ev.from) t.switched = { from: ev.from, to: ev.model, at }; }
         else if (ev.k === 'hire' || ev.k === 'start') setState('working');
         else if (ev.k === 'ask') setState('waiting', ev.label);
-        else if (ev.k === 'leave') setState(ev.ok ? 'done' : 'crashed', ev.ok ? '' : t.reason || 'N’a pas pu finir');
+        else if (ev.k === 'leave') setState(ev.ok ? 'done' : ev.end === 'paused' ? 'pause' : ev.end === 'interrupted' ? 'interrupted' : 'crashed', ev.ok ? '' : ev.end === 'paused' ? 'Mis en pause par le garde-fou' : ev.end === 'interrupted' ? 'Interrompu' : t.reason || 'N’a pas pu finir');
         else if (ev.k === 'end') setState(ev.ok || ev.stopped ? 'done' : 'crashed', ev.ok ? '' : ev.stopped ? 'Demande arrêtée' : 'La demande s’est mal terminée');
         else if ((t.state === 'blocked' || t.state === 'waiting') && (ev.k === 'act' || ev.k === 'say' || ev.k === 'typing' || ev.k === 'report')) setState('working');
         set({ track: { ...get().track, [who]: t } });
@@ -444,7 +448,13 @@ export const useOffice = create<S>((set, get) => ({
       case 'leave': {
         const a = s.agents[ev.who];
         if (!a) break;
-        set({ agents: { ...s.agents, [ev.who]: { ...a, status: ev.ok ? 'done' : 'failed', leftAt: at, tokens: ev.tokens, tools: ev.tools } } });
+        set({ agents: { ...s.agents, [ev.who]: { ...a, status: ev.ok ? 'done' : 'failed', leftAt: at, tokens: ev.tokens, tools: ev.tools, ...(ev.end ? { end: ev.end } : {}) } } });
+        break;
+      }
+      case 'replaced': {
+        const a = s.agents[ev.who];
+        if (!a) break;
+        set({ agents: { ...s.agents, [ev.who]: { ...a, replacedBy: { id: ev.by, name: ev.byName } } }, feed: feed(ev.byName, `reprend la tâche de ${a.name}`, 'hire') });
         break;
       }
       case 'file': {

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { ServerMsg } from '../shared/protocol.ts';
+import type { OfficeEvent, ServerMsg } from '../shared/protocol.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'bureau-fresh-'));
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
@@ -34,6 +34,7 @@ async function office(name: string) {
 }
 
 /** Les séances du faux claude : leurs messages, dans l'ordre (le premier message de chacune). */
+const sessionsText = () => sessions().flatMap((x) => x.texts).join('\n');
 function sessions(): { id: string; texts: string[] }[] {
   const dir = path.join(root, 'claude', 'projects', 'fake');
   return readdirSync(dir).map((f) => ({ id: f.replace(/\.jsonl$/, ''), texts: readFileSync(path.join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).text as string) }));
@@ -180,4 +181,46 @@ test('Étape du carnet : quand Max passe à l’étape suivante, le bureau lui d
   assert.ok(old.texts.some((t) => /Tu passes de l’étape « Questions » à « Recherche »/.test(t)));
   const fresh = sessions().find((x) => x.id === sid())!;
   assert.match(fresh.texts[0], /ETAT-OK/);
+});
+
+test('Corrections 5 : un agent arrêté pendant la pause café est « Pause café », sans relance ni alerte « planté », puis repris', async () => {
+  const { b, msgs } = await office('pause-agent');
+  const alerts: string[] = [];
+  (b as unknown as { notify: (k: string, t: string) => void }).notify = (k, t) => { alerts.push(`${k}:${t}`); };
+  await b.start('Fais le lot AGENT');
+  const evs = () => msgs.filter((m): m is Extract<ServerMsg, { t: 'ev' }> => m.t === 'ev').map((m) => m.ev);
+  await until(() => evs().some((e) => e.k === 'act' && e.tool === 'Bash'));
+  const agentId = (evs().find((e) => e.k === 'hire') as Extract<OfficeEvent, { k: 'hire' }>).id;
+  const m = b.current!.mission;
+  (b as unknown as { setQuota: (q: object) => void }).setQuota({ fiveHour: 0.9, resetsAt: Math.floor(Date.now() / 1000) + 3 * 3600 });
+  await until(() => b.pauseInfo()?.missionId === m.id && b.current?.mission.status !== 'working', 10000);
+  const leave = evs().find((e) => e.k === 'leave' && e.who === agentId) as Extract<OfficeEvent, { k: 'leave' }>;
+  assert.equal(leave.end, 'paused', 'classé Pause café');
+  assert.ok(!evs().some((e) => e.k === 'state' && e.state === 'crashed'), 'jamais « Planté »');
+  assert.ok(!alerts.some((a) => a.startsWith('crash')), 'pas d’alerte « planté »');
+  assert.ok(!sessionsText().includes('Relance-le une seule fois'), 'pas de relance automatique');
+  await until(() => b.history.search('', 0).entries.some((h) => h.id === agentId && h.status === 'paused'));
+  // au reset : la demande reprend, Max confie à nouveau le lot A à un autre agent (« repris par »), qui vérifie l'état réel
+  b.refreshGapMs = 0;
+  process.env.FAKE_QUOTA = '0.2';
+  assert.equal(await b.refreshQuota(), 'Reprise');
+  delete process.env.FAKE_QUOTA;
+  await until(() => evs().some((e) => e.k === 'replaced' && e.who === agentId));
+  const rep = evs().find((e) => e.k === 'replaced') as Extract<OfficeEvent, { k: 'replaced' }>;
+  assert.notEqual(rep.by, agentId);
+  assert.match(sessionsText(), /git status/);
+  b.stop();
+});
+
+test('Corrections 5 : un vrai plantage hors pause reste « Planté », alerté', async () => {
+  const { b, msgs } = await office('vrai-plantage');
+  const alerts: string[] = [];
+  (b as unknown as { notify: (k: string, t: string) => void }).notify = (k, t) => { alerts.push(`${k}:${t}`); };
+  await b.start('Fais le lot PLANTE');
+  const evs = () => msgs.filter((m): m is Extract<ServerMsg, { t: 'ev' }> => m.t === 'ev').map((m) => m.ev);
+  await until(() => evs().some((e) => e.k === 'leave'));
+  const leave = evs().find((e) => e.k === 'leave') as Extract<OfficeEvent, { k: 'leave' }>;
+  assert.equal(leave.ok, false);
+  assert.equal(leave.end, undefined);
+  await until(() => alerts.some((a) => a.startsWith('crash')));
 });

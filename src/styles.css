@@ -860,3 +860,6 @@ button.link { background: none; border: 0; color: inherit; cursor: pointer; padd
 }
 .plain-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: contents; }
 .plain-fieldset:disabled { opacity: 0.6; }
+/* corrections 5 */
+.who-link { text-decoration: underline; cursor: pointer; color: #b98b5e; }
+.hist-row2 em.st-paused { color: #b98b5e; }

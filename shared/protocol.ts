@@ -86,8 +86,13 @@ export type OfficeEvent =
   | { k: 'act_done'; who: string; id: string; ok: boolean }
   /** le rapport qu'un agent rend au chef */
   | { k: 'report'; who: string; text: string }
-  /** un agent a fini son travail et quitte son poste */
-  | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number }
+  /**
+   * un agent a fini son travail et quitte son poste ; end : il n'a pas planté, il a été mis en pause par le garde-fou
+   * (pause café) ou interrompu (bureau redémarré, demande arrêtée)
+   */
+  | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number; end?: 'paused' | 'interrupted' }
+  /** Max a confié à nouveau la tâche d'un agent arrêté (pause, plantage, interruption) à un autre agent */
+  | { k: 'replaced'; who: string; by: string; byName: string }
   /** un échange avec le modèle : ses jetons (context = la taille du contexte relu à cet échange) */
   | { k: 'usage'; who: string; model: string; input: number; output: number; cacheWrite: number; cacheRead: number }
   | { k: 'file'; file: FileInfo; isNew: boolean }
@@ -132,8 +137,10 @@ export interface HistEntry {
   prompt?: string;
   at: number;
   endAt?: number;
-  /** interrupted : le bureau a été coupé pendant qu'il travaillait */
-  status: 'working' | 'done' | 'crashed' | 'interrupted';
+  /** interrupted : le bureau a été coupé pendant qu'il travaillait ; paused : mis en pause par le garde-fou */
+  status: 'working' | 'done' | 'crashed' | 'interrupted' | 'paused';
+  /** sa tâche a été reprise par un autre agent (son identifiant et son nom) */
+  replacedBy?: { id: string; name: string };
   model?: string;
   effort?: string;
   switched?: string;

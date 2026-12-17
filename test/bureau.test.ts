@@ -235,7 +235,7 @@ test('Actualiser : pause gardée au plafond, levée sous le plafond (état péri
   assert.equal(r2, 'Mesure en cours…');
   assert.equal(b.pauseInfo(), null);
   assert.equal(b.quota?.fiveHour, 0.2);
-  await until(() => b.current?.mission.status === 'done' && /mène la mission à son terme/.test(b.current.mission.final ?? ''));
+  await until(() => b.current?.mission.status === 'done' && /agent qui reprend la tâche/.test(b.current.mission.final ?? ''));
   assert.match(b.current!.mission.final ?? '', /première demande : « SILENCE au travail »/, 'même séance (--resume)');
   // la pause enregistrée est effacée du disque
   await new Promise((r) => setTimeout(r, 1300));
