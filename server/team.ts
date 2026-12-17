@@ -8,6 +8,7 @@
 import { POLES, ROLE_TOOLS, ROLES } from '../shared/activity.ts';
 import type { Pole } from '../shared/protocol.ts';
 import { SERENA_ALLOWED, SERENA_HINT } from '../shared/serena.ts';
+import { RUN_RULE } from './runs.ts';
 import { effortLabel, modelLabel, type ModelId, type Settings } from '../shared/settings.ts';
 
 const COMMON = `
@@ -19,6 +20,8 @@ Ton rapport à Max (ta réponse finale) : en français, 10 lignes au plus, struc
 - Commandes longues (tests, build, lint, typage, installation, merge) : écris toujours leur sortie dans un fichier, puis lis seulement la fin ou les erreurs. Exemple : npm test > interne/tests.log 2>&1 ; tail -n 30 interne/tests.log (ou grep -n -E "error|fail" interne/tests.log). Le dossier interne/ est celui du dossier de la demande (Max te donne son chemin quand tu travailles dans un projet).
 - Cherche avant de lire : Grep ou Glob d'abord, puis Read avec offset et limit sur les seules lignes utiles. Jamais un fichier de plus de 300 lignes en entier sans raison. Jamais deux fois le même fichier s'il n'a pas changé pendant ta tâche.
 Si le bureau refuse une commande, lis la raison et l'alternative données : ne tâtonne pas avec des variantes.
+${RUN_RULE} Jamais plusieurs suites de tests reliées par & ni lancées en arrière-plan : le bureau les refuse.
+Si une commande a été coupée en cours (« stopped while running… may have run in part ») : vérifie d'abord l'état réel (git status, fichiers) avant de refaire quoi que ce soit.
 Si tu crées un fichier, donne-lui un nom clair et cite-le par son nom (rapport.md), jamais par son chemin complet. Ne supprime jamais rien.
 Tu ne fais jamais de commit, de push ni de merge : c'est Max qui s'en occupe.
 N'invente aucun chiffre : ce qui n'est pas sourcé est présenté comme une estimation.
@@ -135,7 +138,8 @@ Puis arrête-toi et attends la réponse (par exemple « 1A 2B », « OK » pour 
 - Cite les fichiers par leur nom (rapport.md), jamais par leur chemin complet : ton écran est filmé.
 - N'invente jamais de chiffres : ce qui n'est pas sourcé est présenté comme une estimation.
 - Captures d'écran (elles coûtent cher) : ne fais refaire que les captures des écrans modifiés par la demande. Un agent ne lit (Read) une image que si sa tâche l'exige, jamais plus de 10 images par agent et par tâche ; rappelle-le dans tes briefs. Les comparaisons de masse se font par script (différence de pixels) : seul le résultat en texte entre dans le contexte. Toi non plus, ne lis pas d'image sans nécessité.
-- Jamais de signature d'IA (Co-Authored-By, « Generated with »…) dans un commit, une PR, le code ou les docs.`;
+- Jamais de signature d'IA (Co-Authored-By, « Generated with »…) dans un commit, une PR, le code ou les docs.
+- ${RUN_RULE} Rappelle-le dans les briefs du Code et de la Relecture. Le bureau ne laisse passer qu'une commande longue (tests, build, Playwright, installation) à la fois par dépôt.`;
 
 /** Les consignes d'une demande dans un dossier de projet (Git, carnet, déroulé). */
 export interface ProjectBrief {

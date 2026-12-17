@@ -27,6 +27,7 @@ import type { ProjectBrief } from './team.ts';
 import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
 import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
+import { killable, LONG_LABEL, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
 import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
 import { addUsage, CONTEXT_ALERT, emptyUsage, tokensOf, totalUsage, usageLine } from '../shared/usage.ts';
@@ -56,6 +57,8 @@ sur toi, avec tes mots, comme si tu briefais de nouveaux collègues.
 - Réponds-moi en français, simplement.
 - Va droit au but : je veux des livrables prêts à servir.
 - Range tout dans le dossier de la mission, avec des noms de fichiers clairs.
+- Un seul lancement de tests à la fois. Pour un test instable : ce fichier seulement, en séquence, 3 fois au plus.
+- Arrête tout serveur, navigateur ou processus que tu as lancé avant de rendre ton rapport.
 `;
 
 const README = `# Le Bureau des agents
@@ -215,6 +218,8 @@ interface Current {
   pausedAt?: number;
   /** les services du projet trouvés injoignables à la dernière vérification (texte du bandeau), ou null */
   servicesDown?: string | null;
+  /** la marque des processus de la séance (variable BUREAU_SEANCE), pour le ménage */
+  seance: string;
   /** pourquoi chaque agent est noté « bloqué » (pour ne le dire qu'une fois par raison) */
   blocks: Map<string, { cause: string; text: string; detail?: string }>;
   /** les agents partis sans finir (planté, pause, interruption), pas encore repris par un autre */
@@ -228,7 +233,7 @@ function newCurrent(mission: MissionInfo, extra: Partial<Current> = {}): Current
   return {
     mission, log: [], live: null, names: new Set(), watcher: null, fileTimers: new Map(), idleTimer: null,
     busySince: null, stopAsked: false, lastChefText: '', slots: new Map(), waiters: [], models: new Map(),
-    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), unfinished: new Map(), blocks: new Map(), ...extra,
+    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), unfinished: new Map(), blocks: new Map(), seance: `${mission.id}-${randomBytes(4).toString('hex')}`, ...extra,
   };
 }
 
@@ -277,6 +282,10 @@ export class Bureau {
   hookUrl = '';
   /** les permissions demandées par le bureau, en attente de ta réponse */
   private hookAsks = new Map<string, HookAsk>();
+  /** une seule commande longue à la fois par dépôt (tests, build, Playwright, installation) : qui la tient */
+  private runLocks = new Map<string, { id: string; who: string; name: string; kind: string; since: number; mission: string }>();
+  /** BUREAU_PROC_DIR : un faux /proc pour les tests du ménage */
+  procDir = process.env.BUREAU_PROC_DIR ?? '/proc';
   /** la pause mémoire en cours (au-dessus du seuil réglé), ou null */
   memPause: { since: number; pct: number } | null = null;
   /** les services injoignables du projet de la demande (« Redis injoignable sur 127.0.0.1:6379 »…), ou null */
@@ -1026,7 +1035,7 @@ export class Bureau {
         model: chefModel, effort: s.team.chef.effort, autocompact: s.compactAt, resume, tools: SESSION_TOOLS, allowedTools: serenaDir ? [...ALWAYS_ALLOWED, ...SERENA_ALLOWED] : ALWAYS_ALLOWED,
         ...(serenaDir ? { mcpConfig: serenaMcpConfig(serenaDir, uvxBin()), disallowed: SERENA_DENIED } : {}),
         agents: agentsJson(s, limited, !!serenaDir), appendSystemPrompt: chefPrompt(readRules(this.dir), s, limited, cur.brief), useApiKey: process.env.BUREAU_USE_API_KEY === '1',
-        settings: this.hookSettings(), env: { BUREAU_HOOK_URL: this.hookUrl, BUREAU_HOOK_TOKEN: this.hookToken },
+        settings: this.hookSettings(), env: { BUREAU_HOOK_URL: this.hookUrl, BUREAU_HOOK_TOKEN: this.hookToken, BUREAU_SEANCE: cur.seance },
       },
       (m) => {
         if (cur.live?.proc !== proc) return; // un ancien processus qui parle encore
@@ -1066,10 +1075,16 @@ export class Bureau {
     if (ev.k === 'act_done') {
       const a = cur.openActs.get(ev.id);
       cur.openActs.delete(ev.id);
+      this.releaseRun((l) => l.id === ev.id);
       // Max vient d'écrire le carnet : a-t-il changé d'étape ?
       if (a && a.who === 'chef' && (a.tool === 'Write' || a.tool === 'Edit' || a.tool === 'MultiEdit') && cur.brief && path.basename(a.detail) === path.basename(cur.brief.backlog)) void this.stepCheck(cur);
     }
     this.record(cur, ev);
+    // un agent rend son rapport ou s'en va : son verrou est libéré, et les processus orphelins de la séance sont arrêtés
+    if (ev.k === 'leave' || ev.k === 'report') {
+      this.releaseRun((l) => l.who === ev.who && l.mission === m.id);
+      this.sweep(cur, true);
+    }
     // Max confie à nouveau la tâche d'un agent arrêté : l'ancien est « repris par » le nouveau
     if (ev.k === 'hire') {
       const role = normRole(ev.role);
@@ -1194,6 +1209,9 @@ export class Bureau {
   private finish(cur: Current, ok: boolean, text: string, ms: number, stopped: boolean) {
     const m = cur.mission;
     if (m.status !== 'working') return;
+    // fin ou arrêt de la demande : plus de verrou, et tous les serveurs, navigateurs et tests de la séance sont arrêtés
+    this.releaseRun((l) => l.mission === m.id);
+    this.sweep(cur, false);
     // ceux qui travaillaient encore (mission arrêtée, erreur) quittent leur poste
     const present = cur.live?.norm.present;
     if (present?.size) {
@@ -1486,6 +1504,23 @@ export class Bureau {
     if (tool === 'Bash') {
       const cmd = String(input.command ?? '');
       hint = longOutputHint(cmd);
+      // plusieurs suites de tests en même temps, ou en arrière-plan : refusé
+      const par = parallelTests(cmd, input.run_in_background === true);
+      if (par) { this.record(cur, { k: 'note', who, text: par, level: 'warn' }); return deny(par); }
+      // une seule commande longue à la fois par dépôt
+      const kinds = longKinds(cmd);
+      if (kinds.length) {
+        const repo = (cur.mission.projectId ? this.project(cur.mission.projectId)?.path : null) ?? cur.mission.folder;
+        const lock = this.runLocks.get(repo);
+        const id = String(p.tool_use_id ?? '');
+        const alive = lock && Date.now() - lock.since < 45 * 60_000 && (lock.mission !== cur.mission.id || cur.openActs.has(lock.id) || Date.now() - lock.since < 10_000);
+        if (lock && alive && lock.id !== id) {
+          const msg = `Une suite tourne déjà (${lock.name}, ${LONG_LABEL[lock.kind as keyof typeof LONG_LABEL] ?? lock.kind}, depuis ${Math.max(1, Math.round((Date.now() - lock.since) / 60_000))} min) : attends sa fin.`;
+          this.record(cur, { k: 'note', who, text: `Refusé : ${msg}`, level: 'warn' });
+          return deny(msg);
+        }
+        this.runLocks.set(repo, { id, who, name: who === 'chef' ? 'Max' : this.hireOf(cur, who)?.name ?? 'un agent', kind: kinds[0], since: Date.now(), mission: cur.mission.id });
+      }
       // « Lecture seule » : relu à chaque appel (l'accès peut changer pendant la demande)
       why = this.projectReadOnlyBash(cur, cmd, typeof p.cwd === 'string' ? p.cwd : '');
       if (why) why = withHint(why, 'shell');
@@ -1644,6 +1679,26 @@ export class Bureau {
     this.notify('crash', `${label} a planté : ${reason}`);
     if (policy === 'stop') { this.record(cur, { k: 'note', who, text: 'Demande arrêtée (réglage « Arrêter la demande »).', level: 'error' }); this.stop(); return; }
     if (policy === 'retry' && who !== 'chef' && !cur.relaunched.has(who)) this.relaunch(who, true);
+  }
+
+  private releaseRun(match: (l: { id: string; who: string; mission: string }) => boolean) {
+    for (const [repo, l] of this.runLocks) if (match(l)) this.runLocks.delete(repo);
+  }
+
+  /**
+   * Le ménage : les processus de la séance (serveurs de dev, vite, navigateurs, lanceurs de tests) sont arrêtés ;
+   * onlyOrphans : seulement ceux qui ne descendent plus de Claude Code (au rapport d'un agent). Jamais Docker, Serena,
+   * le serveur du bureau ni Claude Code. Ce qui a été arrêté est noté dans le journal.
+   */
+  sweep(cur: Current, onlyOrphans: boolean): string[] {
+    const procs = sessionProcs(cur.seance, this.procDir);
+    const victims = toStop(procs, cur.live?.proc.pid, onlyOrphans).filter((p) => p.pid !== process.pid && killable(p.cmd));
+    const names: string[] = [];
+    for (const p of victims) {
+      try { process.kill(p.pid, 'SIGTERM'); names.push(`${shortName(p.cmd)} (${p.pid})`); } catch { /* déjà parti */ }
+    }
+    if (names.length) this.record(cur, { k: 'note', who: 'chef', text: `Ménage : ${names.length > 1 ? 'processus arrêtés' : 'processus arrêté'} ${names.join(', ')}.`, level: 'info' });
+    return names;
   }
 
   /**

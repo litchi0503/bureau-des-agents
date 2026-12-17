@@ -284,3 +284,22 @@ test('Corrections 6 A2 : le compteur ne compte que les agents attendus, et Max d
   assert.equal(chefDoing({ ...(idle as object), check: { name: 'Tests', state: 'running' }, chef: { act: null } } as never, now), 'Vérification avant merge : tests');
   assert.equal(chefDoing({ ...(idle as object), chef: { act: null } } as never, now), 'Je réfléchis');
 });
+
+test('Corrections 6 A3 : le hook refuse les tests en parallèle, et une seule commande longue à la fois', async () => {
+  const { b } = await office('verrou');
+  await b.start('SILENCE au travail');
+  await until(() => !!b.current?.live?.norm.started);
+  const bash = (command: string, id: string, extra: object = {}) => b.onHook({ tool_name: 'Bash', tool_input: { command, ...extra }, tool_use_id: id });
+  const par = await bash('npx vitest run a.test.ts & npx vitest run b.test.ts', 't0');
+  assert.equal(par.exit, 2);
+  assert.match(par.stderr ?? '', /--no-file-parallelism/);
+  assert.equal((await bash('npm test', 't-bg', { run_in_background: true })).exit, 2);
+  assert.notEqual((await bash('npm test > interne/t.log 2>&1', 't1')).exit, 2);
+  const busy = await bash('npm run build', 't2');
+  assert.equal(busy.exit, 2);
+  assert.match(busy.stderr ?? '', /^Une suite tourne déjà \(Max, tests, depuis 1 min\) : attends sa fin\.$/);
+  // la commande finie (act_done), le verrou est libre
+  (b as unknown as { onEvent: (c: unknown, e: object) => void }).onEvent(b.current, { k: 'act_done', who: 'chef', id: 't1', ok: true });
+  assert.notEqual((await bash('npm run build', 't3')).exit, 2);
+  b.stop();
+});
