@@ -877,3 +877,11 @@ button.link { background: none; border: 0; color: inherit; cursor: pointer; padd
 .energy.mem.warn .energy-bar i { background: #ffd166; }
 .energy.mem.paused .energy-bar i { background: #ff7a7a; }
 .energy.mem.paused { color: #ffb3b3; }
+/* corrections 6 : A5 */
+.strip-check { padding: 6px 10px; border-radius: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.strip-check.running { background: rgba(79, 179, 255, 0.12); border: 1px solid rgba(79, 179, 255, 0.4); }
+.strip-check.fail { background: rgba(224, 65, 47, 0.16); border: 1px solid rgba(224, 65, 47, 0.6); color: #ffb3b3; }
+.service-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.service-row input:not(.num) { flex: 1 1 110px; min-width: 0; }
+input.num { width: 72px; }
+.inline.wrap { flex-wrap: wrap; gap: 12px; }

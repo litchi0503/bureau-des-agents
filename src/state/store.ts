@@ -260,7 +260,7 @@ export const useOffice = create<S>((set, get) => ({
   resetMission: (m) => {
     set({
       mission: m, chef: emptyChef(), agents: {}, order: [], plan: [], files: [], asks: {}, stats: emptyStats(),
-      feed: [], final: null, busySince: null, workMs: 0, showFinal: false, planHistory: [], track: {},
+      feed: [], final: null, busySince: null, workMs: 0, showFinal: false, planHistory: [], track: {}, check: null,
     });
     bus.reset();
   },

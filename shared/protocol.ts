@@ -191,6 +191,9 @@ export interface Quota {
 }
 
 /** Un projet : un dossier existant (souvent un dépôt git) dans lequel l'équipe travaille. */
+/** Un service du projet à vérifier : Redis (PING), Postgres (SSLRequest) ou une simple connexion TCP. */
+export interface ServiceCheck { name: string; host: string; port: number; type: 'postgres' | 'redis' | 'tcp' }
+
 export interface ProjectInfo {
   id: string;
   name: string;
@@ -223,6 +226,12 @@ export interface ProjectInfo {
   serena?: boolean;
   /** calculé : uv est installé (sinon Serena ne peut pas être lancé) */
   serenaUv?: boolean;
+  /** durée maximale des vérifications avant merge, en minutes (tests : 20, le reste : 10 si absent) */
+  checkMinutes?: { tests: number; other: number };
+  /** les services à vérifier (base, cache…) avant de lancer l'équipe et les vérifications */
+  services?: ServiceCheck[];
+  /** la commande qui relance les services (bouton « Relancer les services » ; le clic vaut permission) */
+  restartCmd?: string;
   busy?: boolean;
   missionId?: string;
 }

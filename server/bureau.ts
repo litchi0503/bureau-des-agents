@@ -28,7 +28,7 @@ import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
 import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
 import { memStep, memUsed, topProcs } from './memory.ts';
-import { killable, LONG_LABEL, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
+import { isTestCheck, killable, LONG_LABEL, runCheck, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
 import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
 import { addUsage, CONTEXT_ALERT, emptyUsage, tokensOf, totalUsage, usageLine } from '../shared/usage.ts';
@@ -455,6 +455,8 @@ export class Bureau {
     }
   }
   memWaitStepMs = 5000;
+  /** une vérification avant merge sans aucune sortie pendant ce délai est arrêtée */
+  checkSilentMs = 5 * 60_000;
 
   /** La part de la semaine utilisée (0-1) : 0 si elle s'est déjà rechargée, undefined si inconnue. */
   private weekUsed(): number | undefined {
@@ -1831,12 +1833,16 @@ export class Bureau {
       // le merge vers la base n'est permis que si lint, typage, tests et build sont verts : le bureau les lance lui-même
       const checks = proj.commands.filter((c) => c.confirmed && c.name !== 'Merge');
       if (!checks.length) return no('Merge refusé : aucune commande de vérification confirmée pour ce projet (fiche du projet, « Commandes détectées »).');
+      const lim = proj.checkMinutes ?? { tests: 20, other: 10 };
       for (const c of checks) {
         this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: 'running' });
-        const r = await new Promise<{ ok: boolean; out: string }>((resolve) => execFile('sh', ['-c', c.cmd], { cwd: proj.path, timeout: 15 * 60_000, maxBuffer: 16 * 1024 * 1024 }, (e, out, err) => resolve({ ok: !e, out: `${out}${err}`.slice(-600) })));
-        this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: r.ok ? 'ok' : 'fail', ...(r.ok ? {} : { reason: 'en échec' }) });
-        this.record(cur, { k: 'note', who: 'chef', text: `Vérification avant merge : ${c.name} (${c.cmd}) ${r.ok ? 'verte' : 'en échec'}.`, level: r.ok ? 'info' : 'warn' });
-        if (!r.ok) return no(`Merge refusé : ${c.name} (${c.cmd}) n’est pas vert.\n${r.out}`);
+        const maxMs = (isTestCheck(c.name, c.cmd) ? lim.tests : lim.other) * 60_000;
+        const r = await runCheck(c.cmd, proj.path, maxMs, this.checkSilentMs, { ...process.env, BUREAU_SEANCE: cur.seance });
+        // rouge, avec la raison : « tests arrêtés : plus aucune sortie depuis 5 min, dernière ligne : … »
+        const why = r.reason ? `${c.name.toLowerCase()} ${r.reason}` : r.ok ? '' : 'en échec';
+        this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: r.ok ? 'ok' : 'fail', ...(r.ok ? {} : { reason: why }) });
+        this.record(cur, { k: 'note', who: 'chef', text: `Vérification avant merge : ${c.name} (${c.cmd}) ${r.ok ? 'verte' : r.reason ? `rouge (${why})` : 'en échec'}.`, level: r.ok ? 'info' : 'warn' });
+        if (!r.ok) return no(r.reason ? `Merge refusé : ${why}. Regarde pourquoi (un test qui attend un service, un serveur resté ouvert…) avant de relancer.\n${r.out}` : `Merge refusé : ${c.name} (${c.cmd}) n’est pas vert.\n${r.out}`);
       }
       cur.baseOpen = true;
     }
@@ -1993,6 +1999,15 @@ export class Bureau {
     }
     if (typeof patch.chain === 'boolean') p.chain = patch.chain;
     if (typeof patch.serena === 'boolean') p.serena = patch.serena;
+    if (patch.checkMinutes && typeof patch.checkMinutes === 'object') {
+      const n = (v: unknown, d: number) => Math.max(1, Math.min(120, Math.round(Number(v) || d)));
+      p.checkMinutes = { tests: n(patch.checkMinutes.tests, 20), other: n(patch.checkMinutes.other, 10) };
+    }
+    if (Array.isArray(patch.services)) {
+      p.services = patch.services.slice(0, 10).map((x) => ({ name: String(x.name ?? '').trim().slice(0, 30), host: String(x.host ?? '').trim().slice(0, 100), port: Math.round(Number(x.port)), type: (['postgres', 'redis', 'tcp'] as const).find((t) => t === x.type) ?? 'tcp' as const }))
+        .filter((x) => x.name && /^[\w.-]+$/.test(x.host) && x.port > 0 && x.port < 65536);
+    }
+    if (typeof patch.restartCmd === 'string') p.restartCmd = patch.restartCmd.trim().slice(0, 300);
     if (typeof patch.backlogFile === 'string') { const f = patch.backlogFile.trim(); if (!f.includes('..') && !path.isAbsolute(f)) p.backlogFile = f.slice(0, 200); }
   }
 

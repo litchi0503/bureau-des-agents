@@ -51,3 +51,16 @@ test('Ménage : seulement les processus de la séance, jamais Docker, Serena, le
   assert.deepEqual(toStop(procs, 100, false).map((p) => p.pid).sort(), [101, 102, 103], 'à la fin : tous ceux de la séance');
   assert.equal(killable('docker compose up vite'), false);
 });
+
+test('Vérification muette : arrêtée après le délai sans sortie, avec la dernière ligne ; durée maximale ; verte sinon', async () => {
+  const { runCheck } = await import('../server/runs.ts');
+  const quiet = await runCheck('echo "Lancement des tests"; sleep 30', root, 60_000, 400);
+  assert.equal(quiet.ok, false);
+  assert.match(quiet.reason ?? '', /^arrêtés : plus aucune sortie depuis 0 min, dernière ligne : Lancement des tests$/);
+  const long = await runCheck('while true; do echo tic; sleep 0.1; done', root, 600, 5000);
+  assert.match(long.reason ?? '', /durée maximale/);
+  const green = await runCheck('echo ok', root, 60_000, 5000);
+  assert.deepEqual([green.ok, green.reason], [true, undefined]);
+  const red = await runCheck('exit 3', root, 60_000, 5000);
+  assert.deepEqual([red.ok, red.reason], [false, undefined]);
+});

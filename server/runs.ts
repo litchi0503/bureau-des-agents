@@ -3,6 +3,7 @@
 //   - une seule commande longue à la fois par dépôt (le verrou est tenu par le bureau, voir bureau.ts) ;
 //   - au rapport d'un agent : les processus orphelins de la séance (serveurs de dev, navigateurs, tests) sont arrêtés ;
 //     à la fin de la demande : tous ceux de la séance. Jamais Docker, Serena, le serveur du bureau ni Claude Code.
+import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { lex } from './policy.ts';
@@ -136,4 +137,44 @@ export function toStop(procs: Proc[], root: number | undefined, onlyOrphans: boo
     return false;
   };
   return procs.filter((p) => p.pid !== root && killable(p.cmd) && (!onlyOrphans || !root || !underRoot(p)));
+}
+
+// ── Les vérifications avant merge, lancées par le bureau ──
+
+export interface CheckResult { ok: boolean; out: string; reason?: string }
+
+/** Une vérification est-elle une suite de tests (durée maximale propre) ? */
+export const isTestCheck = (name: string, cmd: string) => /test|e2e|playwright|vitest|jest/i.test(`${name} ${cmd}`);
+
+/**
+ * Lance une vérification (sh -c) : arrêtée (avec tout son groupe de processus) au-delà de maxMs, ou après silentMs sans
+ * aucune sortie ; la raison dit pourquoi, avec la dernière ligne vue.
+ */
+export function runCheck(cmd: string, cwd: string, maxMs: number, silentMs: number, env?: NodeJS.ProcessEnv): Promise<CheckResult> {
+  return new Promise((resolve) => {
+    const child = spawn('sh', ['-c', cmd], { cwd, env: env ?? process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let last = Date.now();
+    let reason: string | undefined;
+    const lastLine = () => out.split('\n').map((l) => l.trim()).filter(Boolean).pop()?.slice(0, 160) ?? '(aucune)';
+    const stop = (why: string) => {
+      if (reason) return;
+      reason = why;
+      try { process.kill(-child.pid!, 'SIGTERM'); } catch { /* déjà fini */ }
+      setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* */ } }, 3000).unref();
+    };
+    const take = (b: Buffer) => { out = (out + b.toString('utf8')).slice(-20000); last = Date.now(); };
+    child.stdout.on('data', take);
+    child.stderr.on('data', take);
+    const t0 = Date.now();
+    const timer = setInterval(() => {
+      if (Date.now() - t0 > maxMs) stop(`arrêtés : plus de ${Math.round(maxMs / 60_000)} min (durée maximale), dernière ligne : ${lastLine()}`);
+      else if (Date.now() - last > silentMs) stop(`arrêtés : plus aucune sortie depuis ${Math.round(silentMs / 60_000)} min, dernière ligne : ${lastLine()}`);
+    }, Math.min(1000, Math.max(50, silentMs / 4)));
+    child.on('close', (code) => {
+      clearInterval(timer);
+      resolve({ ok: !reason && code === 0, out: out.slice(-600), ...(reason ? { reason } : {}) });
+    });
+    child.on('error', (e) => { clearInterval(timer); resolve({ ok: false, out: '', reason: e.message }); });
+  });
 }

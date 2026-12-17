@@ -1,6 +1,6 @@
 // Les projets (travailler dans un dossier existant) et le carnet de Max, projet par projet.
 import { useEffect, useRef, useState } from 'react';
-import type { ProjectInfo } from '../../shared/protocol.ts';
+import type { ServiceCheck, ProjectInfo } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
 import { resumeMission } from '../net/link.ts';
 import { savePref, useOffice } from '../state/store.ts';
@@ -96,7 +96,7 @@ const ACCESS: [ProjectInfo['access'], string, string][] = [
 ];
 
 /** Les champs de la fiche que « Enregistrer » envoie (le reste est calculé par le serveur, ou enregistré tout de suite). */
-const editable = (x: ProjectInfo) => ({ name: x.name, path: x.path, access: x.access, base: x.base, forbidden: x.forbidden, commands: x.commands, readFirst: x.readFirst, backlogFile: x.backlogFile });
+const editable = (x: ProjectInfo) => ({ name: x.name, path: x.path, access: x.access, base: x.base, forbidden: x.forbidden, commands: x.commands, readFirst: x.readFirst, backlogFile: x.backlogFile, checkMinutes: x.checkMinutes ?? { tests: 20, other: 10 }, services: x.services ?? [], restartCmd: x.restartCmd ?? '' });
 const same = (a: ProjectInfo, b: ProjectInfo) => JSON.stringify(editable(a)) === JSON.stringify(editable(b));
 
 function ProjectSheet({ p }: { p: ProjectInfo }) {
@@ -180,6 +180,32 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
           {!d.commands.length && <p className="small muted">Aucune commande trouvée dans package.json, composer.json, Makefile ou scripts/.</p>}
           <button className="btn small ghost" onClick={() => setD({ ...d, commands: [...d.commands, { name: 'Tests', cmd: '', confirmed: false }] })}>+ Une commande</button>
         </div>
+        <h4 className="set-sec">Durée maximale des vérifications avant merge</h4>
+        <div className="inline wrap">
+          <label className="inline"><span>Tests</span><input type="number" min={1} max={120} value={(d.checkMinutes ?? { tests: 20, other: 10 }).tests} onChange={(e) => setD({ ...d, checkMinutes: { ...(d.checkMinutes ?? { tests: 20, other: 10 }), tests: Number(e.target.value) } })} aria-label="Durée maximale des tests, en minutes" className="num" /><span>min</span></label>
+          <label className="inline"><span>Le reste</span><input type="number" min={1} max={120} value={(d.checkMinutes ?? { tests: 20, other: 10 }).other} onChange={(e) => setD({ ...d, checkMinutes: { ...(d.checkMinutes ?? { tests: 20, other: 10 }), other: Number(e.target.value) } })} aria-label="Durée maximale des autres vérifications, en minutes" className="num" /><span>min</span></label>
+        </div>
+        <p className="small muted">Au-delà, ou après 5 min sans aucune sortie, la vérification est arrêtée et marquée en rouge avec la raison (Max la reçoit).</p>
+        <h4 className="set-sec">Services à vérifier</h4>
+        <div className="services">
+          {(d.services ?? []).map((x, i) => {
+            const upd = (patch: Partial<ServiceCheck>) => setD({ ...d, services: (d.services ?? []).map((y, j) => (j === i ? { ...y, ...patch } : y)) });
+            return (
+              <div key={i} className="service-row">
+                <input value={x.name} onChange={(e) => upd({ name: e.target.value })} aria-label="Nom du service" placeholder="Redis" />
+                <input value={x.host} onChange={(e) => upd({ host: e.target.value })} aria-label="Hôte" placeholder="127.0.0.1" />
+                <input type="number" value={x.port || ''} onChange={(e) => upd({ port: Number(e.target.value) })} aria-label="Port" placeholder="6379" className="num" />
+                <select value={x.type} onChange={(e) => upd({ type: e.target.value as ServiceCheck['type'] })} aria-label="Type">
+                  <option value="postgres">postgres</option><option value="redis">redis</option><option value="tcp">tcp</option>
+                </select>
+                <button className="btn small ghost" aria-label={`Retirer ${x.name || 'ce service'}`} onClick={() => setD({ ...d, services: (d.services ?? []).filter((_, j) => j !== i) })}>✕</button>
+              </div>
+            );
+          })}
+          <button className="btn small ghost" onClick={() => setD({ ...d, services: [...(d.services ?? []), { name: '', host: '127.0.0.1', port: 0, type: 'tcp' }] })}>+ Un service</button>
+        </div>
+        <label className="field"><span>Commande de relance</span><input value={d.restartCmd ?? ''} onChange={(e) => setD({ ...d, restartCmd: e.target.value })} placeholder="cd /chemin/du/projet && docker compose restart" /></label>
+        <p className="small muted">Vérifiés au démarrage du bureau, au lancement ou à la reprise d’une demande, et avant chaque vérification avant merge. Après un wsl --shutdown, les ports Docker se cassent souvent : « Relancer les services » suffit en général.</p>
         <h4 className="set-sec">À lire avant chaque demande <span className="muted small">(des fichiers précis, pas de dossier)</span></h4>
         {!!p.readFirstWide?.length && (
           <p className="small warn-text">Liste trop large, coûteux : {p.readFirstWide.join(', ')} {p.readFirstWide.length > 1 ? 'sont des dossiers' : 'est un dossier'}, relu à chaque demande. Retire-le et ajoute seulement les fichiers utiles.</p>
