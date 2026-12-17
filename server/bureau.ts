@@ -82,6 +82,16 @@ function initialSettings(): Settings {
   return s;
 }
 const IDLE_STOP_MS = 15 * 60 * 1000;
+/** au-delà, Max écrit etat.md et repart dans une séance neuve (dès la fin de l'action en cours) */
+export const CHEF_FRESH_TOKENS = 80_000;
+/** la ligne qui finit un tour de Max quand une étape est terminée : le bureau le relance dans une séance neuve */
+const STEP_DONE = /(^|\n)[ \t]*\[Étape terminée\][ \t]*\.?[ \t]*$/;
+const STEP_MARK = /\n?[ \t]*\[Étape terminée\][ \t]*\.?[ \t]*$/;
+/** la mémoire de Max entre deux séances, dans le dossier de la demande */
+const etatFile = (m: MissionInfo) => path.join(m.folder, 'etat.md');
+const hasEtat = (m: MissionInfo) => FRESH && existsSync(etatFile(m));
+/** BUREAU_FRESH=off (pour mesurer) : mêmes étapes, mais Max garde sa séance (l'ancien comportement) */
+const FRESH = process.env.BUREAU_FRESH !== 'off';
 const MAX_LOG = 8000;
 const MAX_MISSIONS = 300;
 
@@ -136,6 +146,8 @@ interface Live {
   resumed: boolean;
   /** le dernier message vient de ton patron (et non d'une reprise automatique) */
   byUser: boolean;
+  /** une séance neuve (repartie de etat.md) : l'alerte des 80 000 jetons ne compte qu'après son premier tour */
+  fresh?: boolean;
 }
 
 interface Current {
@@ -176,6 +188,14 @@ interface Current {
   notices: string[];
   /** « Reprendre quand même » : le prochain message reprend la séance sans nouvel avertissement */
   resumeOk?: boolean;
+  /** le bureau a déjà demandé à Max d'écrire etat.md (contexte au-delà de 80 000 jetons) dans cette séance */
+  renewAsked?: boolean;
+  /** combien de fois Max est reparti à neuf dans cette demande */
+  renewals?: number;
+  /** les outils en cours (vus commencer, pas encore finir) : qui, quoi, depuis quand */
+  openActs: Map<string, { who: string; tool: string; detail: string; at: number }>;
+  /** l'étape de la demande lue dans le carnet (pour voir Max passer à la suivante) */
+  step?: string;
 }
 
 /** Un message gardé le temps que tu choisisses : reprendre une longue séance, ou repartir d'un résumé. */
@@ -185,7 +205,7 @@ function newCurrent(mission: MissionInfo, extra: Partial<Current> = {}): Current
   return {
     mission, log: [], live: null, names: new Set(), watcher: null, fileTimers: new Map(), idleTimer: null,
     busySince: null, stopAsked: false, lastChefText: '', slots: new Map(), waiters: [], models: new Map(),
-    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], ...extra,
+    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), ...extra,
   };
 }
 
@@ -276,6 +296,7 @@ export class Bureau {
     for (const m of this.state.missions) if (m.status === 'working') m.status = 'stopped';
     await this.history.init(this.settings.follow.keepMonths, this.state.missions, this.recDir).catch((e) => console.error('  ⚠  Historique des agents :', e instanceof Error ? e.message : e));
     await this.markInterrupted().catch(() => {});
+    await this.recountUsage().catch(() => {});
     await this.restore();
     this.startProbing();
     setInterval(() => this.watchdog(), 30_000).unref();
@@ -292,6 +313,31 @@ export class Bureau {
       const ev: OfficeEvent = { k: 'state', who: id, state: 'interrupted', reason: 'interrompu (bureau redémarré)' };
       await appendFile(path.join(this.recDir, `${missionId}.jsonl`), JSON.stringify({ at, ev }) + '\n').catch(() => {});
     }
+  }
+
+  /**
+   * La consommation d'une demande arrêtée ou plantée (bureau coupé avant la sauvegarde) : refaite à partir de son
+   * enregistrement, échange par échange. Une seule fois par demande (ensuite, elle est gardée au fil de l'eau).
+   */
+  private async recountUsage() {
+    let changed = false;
+    for (const m of this.state.missions) {
+      if (m.status === 'working' || (m.usage && Object.keys(m.usage.byModel).length)) continue;
+      const raw = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
+      const u = emptyUsage();
+      const names = new Map<string, string>([['chef', 'Max']]);
+      for (const line of raw.split('\n')) {
+        if (!line.includes('"usage"') && !line.includes('"hire"')) continue;
+        try {
+          const ev = (JSON.parse(line) as Logged).ev;
+          if (ev.k === 'hire') names.set(ev.id, ev.name);
+          else if (ev.k === 'usage') addUsage(u, ev, names.get(ev.who) ?? 'Un agent');
+        } catch { /* ligne abîmée */ }
+      }
+      m.usage = u;
+      changed = true;
+    }
+    if (changed) this.save();
   }
 
   claudeInfo(): ClaudeInfo {
@@ -535,7 +581,8 @@ export class Bureau {
     const file = this.sessionFile(m.sessionId);
     const usage = file ? await sessionUsage(file) : null;
     if (usage && usage.tokens > (m.contextTokens ?? 0)) m.contextTokens = usage.tokens;
-    const cur = newCurrent(m, { log, names, lastChefText: m.final ?? '', quotaBase: this.weekUsed(), brief });
+    const step = proj && brief ? parseBacklog(await readFile(this.carnetFile(proj).abs, 'utf8').catch(() => ''))?.find((r) => r.id === requestId)?.step : undefined;
+    const cur = newCurrent(m, { log, names, lastChefText: m.final ?? '', quotaBase: this.weekUsed(), brief, ...(step ? { step } : {}) });
     this.current = cur;
     this.watch(cur);
     this.broadcast({ t: 'mission', mission: m });
@@ -559,6 +606,8 @@ export class Bureau {
    * (fichier de la séance, sinon ce que le bureau a noté), l'âge du cache de la dernière activité.
    */
   async resumeCost(m: MissionInfo): Promise<number> {
+    // Max repartira de etat.md, dans une séance neuve : la reprise ne coûte rien de plus
+    if (hasEtat(m)) return 0;
     const file = this.sessionFile(m.sessionId);
     const u = file ? await sessionUsage(file) : null;
     const tokens = Math.max(u?.tokens ?? 0, m.contextTokens ?? 0);
@@ -590,7 +639,7 @@ export class Bureau {
       return true;
     }
     if (this.current?.mission.status === 'working') throw new Error('L’équipe est déjà sur une demande : attends qu’elle la rende, ou arrête-la.');
-    if (!this.sessionResumable(m.sessionId)) {
+    if (!this.sessionResumable(m.sessionId) && !hasEtat(m)) {
       this.broadcast({ t: 'resume_failed', missionId: m.id, title: m.title, reason: m.sessionId ? 'Claude Code a effacé cette séance (trop ancienne ou introuvable).' : 'Cette mission n’a pas de séance enregistrée.' });
       return false;
     }
@@ -778,7 +827,7 @@ export class Bureau {
     this.state.missions.push(mission);
     if (this.state.missions.length > MAX_MISSIONS) this.state.missions.splice(0, this.state.missions.length - MAX_MISSIONS);
     this.save();
-    const cur = newCurrent(mission, { busySince: Date.now(), quotaBase: this.weekUsed(), brief });
+    const cur = newCurrent(mission, { busySince: Date.now(), quotaBase: this.weekUsed(), brief, ...(brief ? { step: 'Questions' } : {}) });
     this.current = cur;
     if (proj) this.locks.acquire(proj.id, mission.id);
     this.watch(cur);
@@ -813,8 +862,10 @@ export class Bureau {
       this.record(cur, { k: 'error', message: `${blocked.message} Je garde ton message et je le lui transmettrai à la reprise.` });
       return;
     }
-    // reprendre une longue séance (ou une séance dont le cache a expiré) : on demande d'abord
-    if (!opts.auto && !opts.force && !cur.resumeOk && cur.mission.status !== 'working' && cur.mission.sessionId) {
+    // Max repart de etat.md (une séance neuve, toujours petite) : rien à demander. Sinon, reprendre une longue séance
+    // (ou une séance dont le cache a expiré) : on demande d'abord
+    const renewing = cur.mission.status !== 'working' && hasEtat(cur.mission);
+    if (!renewing && !opts.auto && !opts.force && !cur.resumeOk && cur.mission.status !== 'working' && cur.mission.sessionId) {
       const m = cur.mission;
       // la taille vient du dernier échange (notée à chaque tour, et relue dans la séance à la réouverture)
       const f = this.sessionFile(m.sessionId);
@@ -834,11 +885,7 @@ export class Bureau {
         this.record(cur, { k: 'note', who: 'chef', text: `Branche ${cur.mission.branch} recréée depuis ${proj?.base ?? 'la base'}.`, level: 'info' });
       } catch { this.record(cur, { k: 'note', who: 'chef', text: `Je n’ai pas pu recréer la branche ${cur.mission.branch} : Max la recréera.`, level: 'warn' }); }
     }
-    let l = cur.live;
-    if (!l || !l.proc.alive) l = this.spawn(cur);
     if (cur.idleTimer) { clearTimeout(cur.idleTimer); cur.idleTimer = null; }
-    l.lastText = clean;
-    l.byUser = !opts.auto;
     cur.stopAsked = false;
     // le budget de la demande était atteint et Max a demandé : ta réponse lui rouvre un budget
     if (cur.budgetAsked) { cur.budgetAsked = false; cur.quotaBase = this.weekUsed(); }
@@ -851,7 +898,67 @@ export class Bureau {
     this.record(cur, { k: 'start', text: clean });
     // les messages du bureau gardés pour Max (l'accès du projet a changé…)
     const notes = cur.notices.splice(0);
-    l.proc.send(notes.length ? `${notes.map((n) => `[Message du bureau] ${n}`).join('\n')}\n\n${clean}` : clean);
+    const body = notes.length ? `${notes.map((n) => `[Message du bureau] ${n}`).join('\n')}\n\n${clean}` : clean;
+    // la réponse de ton patron, une validation, une reprise (bouton, Telegram, pause café) : Max repart de etat.md
+    if (renewing) { this.renew(cur, opts.auto ? 'reprise' : 'nouveau message de ton patron', body, !opts.auto); return; }
+    let l = cur.live;
+    if (!l || !l.proc.alive) l = this.spawn(cur);
+    l.lastText = clean;
+    l.byUser = !opts.auto;
+    l.proc.send(body);
+  }
+
+  /**
+   * Max repart à neuf : sa séance est fermée, une séance neuve s'ouvre, qui ne reçoit que ses consignes (le règlement,
+   * la carte), etat.md et ce qui suit. Pour ton patron, rien ne change : même demande, même fil, même robot.
+   */
+  private renew(cur: Current, why: string, text?: string, byUser = false) {
+    const old = cur.live;
+    if (old) { old.stopping = true; cur.live = null; old.proc.stop(); }
+    cur.renewAsked = false;
+    cur.renewals = (cur.renewals ?? 0) + 1;
+    const l = this.spawn(cur, { fresh: true });
+    l.fresh = true;
+    const msg = this.freshMessage(cur, why, text);
+    l.lastText = msg;
+    l.byUser = byUser;
+    this.record(cur, { k: 'note', who: 'chef', text: `Max repart à neuf (${why}) : nouvelle séance, à partir de etat.md.`, level: 'info' });
+    l.proc.send(msg);
+  }
+
+  /**
+   * Max a changé l'étape de la demande dans le carnet : fin d'étape. Le bureau lui demande etat.md et un tour fini,
+   * puis le relance dans une séance neuve (même règle que le seuil des 80 000 jetons, une fois par séance).
+   */
+  private async stepCheck(cur: Current) {
+    const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
+    if (!proj || !cur.brief) return;
+    const raw = await readFile(this.carnetFile(proj).abs, 'utf8').catch(() => '');
+    const step = parseBacklog(raw)?.find((r) => r.id === cur.brief!.requestId)?.step ?? '';
+    const before = cur.step;
+    cur.step = step;
+    const l = cur.live;
+    if (!FRESH || !before || !step || step === before || cur.renewAsked || !l?.proc.alive || cur.mission.status !== 'working') return;
+    cur.renewAsked = true;
+    this.record(cur, { k: 'note', who: 'chef', text: `Étape suivante (${before} → ${step}) : Max écrit etat.md, puis repart dans une séance neuve.`, level: 'info' });
+    l.proc.send(`[Message du bureau] Tu passes de l’étape « ${before} » à « ${step} ». Finis l’action en cours (attends les rapports des agents déjà lancés), écris etat.md, puis termine ton tour par la ligne seule [Étape terminée] : tu repartiras dans une séance neuve.`);
+  }
+
+  /** Le premier message d'une séance neuve : la demande, etat.md, le dernier message de Max, puis la suite. */
+  private freshMessage(cur: Current, why: string, text?: string): string {
+    const m = cur.mission;
+    const etat = (() => { try { return readFileSync(etatFile(m), 'utf8').trim().slice(0, 6000); } catch { return ''; } })();
+    const last = cur.lastChefText.replace(STEP_MARK, '').trim();
+    const head = cur.brief ? `[Demande ${cur.brief.requestId}] ` : '';
+    return [
+      `${head}[Nouvelle séance] Le bureau t’a fait repartir à neuf (${why}) : tu ne te souviens que de ce qui suit.`,
+      `- La demande d’origine : « ${m.prompt.slice(0, 4000)} »`,
+      `- Ta mémoire, etat.md (dans le dossier de la demande) :\n<<<\n${etat || '(vide)'}\n>>>`,
+      ...(text && last ? [`- Ton dernier message à ton patron (texte complet) :\n<<<\n${last.slice(0, 8000)}\n>>>`] : []),
+      '- L’historique complet de tes échanges avec ton patron est dans conversation.jsonl (dossier de la demande) : cherches-y avec grep, ou lis-le avec offset et limit, seulement pour retrouver une question ou une réponse passée.',
+      '',
+      text ? `Message de ton patron : ${text}` : 'Passe à l’étape suivante du déroulé.',
+    ].join('\n');
   }
 
   private spawn(cur: Current, opts: { fresh?: boolean } = {}): Live {
@@ -905,6 +1012,11 @@ export class Bureau {
 
   private onEvent(cur: Current, ev: OfficeEvent) {
     const m = cur.mission;
+    if (ev.k === 'say' && ev.who === 'chef' && STEP_MARK.test(ev.text)) {
+      const text = ev.text.replace(STEP_MARK, '').trimEnd();
+      if (!text) return;
+      ev = { ...ev, text };
+    }
     if (ev.k === 'init') {
       const sid = cur.live?.norm.sessionId;
       if (sid) m.sessionId = sid;
@@ -912,6 +1024,13 @@ export class Bureau {
     }
     if (ev.k === 'say' && ev.who === 'chef') cur.lastChefText = ev.text;
     countStats(m.stats, ev);
+    if (ev.k === 'act') cur.openActs.set(ev.id, { who: ev.who, tool: ev.tool, detail: ev.detail, at: Date.now() });
+    if (ev.k === 'act_done') {
+      const a = cur.openActs.get(ev.id);
+      cur.openActs.delete(ev.id);
+      // Max vient d'écrire le carnet : a-t-il changé d'étape ?
+      if (a && a.who === 'chef' && (a.tool === 'Write' || a.tool === 'Edit' || a.tool === 'MultiEdit') && cur.brief && path.basename(a.detail) === path.basename(cur.brief.backlog)) void this.stepCheck(cur);
+    }
     this.record(cur, ev);
     if (ev.k === 'usage') this.onUsage(cur, ev);
     if (ev.k === 'leave') {
@@ -923,13 +1042,22 @@ export class Bureau {
         this.onAgentCrash(cur, ev.who, last?.text ? last.text.replace(/\s+/g, ' ').slice(0, 200) : 'L’agent s’est arrêté sur une erreur.');
       }
     }
-    if (ev.k === 'hire' || ev.k === 'init') this.save();
+    // la consommation est gardée au fil de l'eau : une demande arrêtée ou plantée la garde (sauvegarde groupée, 1 s)
+    if (ev.k === 'hire' || ev.k === 'init' || ev.k === 'usage') this.save();
   }
 
   /** Additionne un échange à la consommation de la demande ; une séance trop grosse : Max passe la main. */
   private onUsage(cur: Current, ev: Extract<OfficeEvent, { k: 'usage' }>) {
     const name = ev.who === 'chef' ? 'Max' : (cur.log.find((x) => x.ev.k === 'hire' && x.ev.id === ev.who)?.ev as { name?: string } | undefined)?.name ?? 'Un agent';
-    if (!addUsage((cur.mission.usage ??= emptyUsage()), ev, name)) return;
+    const crossed = addUsage((cur.mission.usage ??= emptyUsage()), ev, name);
+    // Max au-delà de 80 000 jetons : il finit l'action en cours, écrit etat.md, et le bureau le relance dans une séance neuve
+    const l = cur.live;
+    if (ev.who === 'chef' && l && !l.fresh && !cur.renewAsked && ev.input + ev.cacheWrite + ev.cacheRead > CHEF_FRESH_TOKENS && cur.mission.status === 'working' && l.proc.alive) {
+      cur.renewAsked = true;
+      this.record(cur, { k: 'note', who: 'chef', text: `Contexte de Max au-delà de ${Math.round(CHEF_FRESH_TOKENS / 1000)} 000 jetons : il écrit etat.md, puis repart dans une séance neuve.`, level: 'info' });
+      l.proc.send(`[Message du bureau] Ton contexte dépasse ${Math.round(CHEF_FRESH_TOKENS / 1000)} 000 jetons. Finis l’action en cours (attends les rapports des agents déjà lancés), écris etat.md, puis termine ton tour par la ligne seule [Étape terminée] : tu repartiras dans une séance neuve.`);
+    }
+    if (!crossed) return;
     const k = Math.round(CONTEXT_ALERT / 1000);
     this.record(cur, { k: 'note', who: ev.who, text: `Contexte au-delà de ${k} 000 jetons : chaque action relit tout. Max va passer la suite à un agent neuf.`, level: 'warn' });
     const text = ev.who === 'chef'
@@ -946,6 +1074,13 @@ export class Bureau {
     cur.mission.lastActiveAt = Date.now();
     // des membres de l'équipe travaillent encore : Max reprendra la main quand ils auront rendu leur travail
     if (l && l.norm.present.size > 0 && r.ok && !cur.stopAsked) return;
+    if (l) l.fresh = false;
+    // une étape est finie (« [Étape terminée] ») : le bureau relance Max dans une séance neuve, qui part de etat.md
+    if (r.ok && !cur.stopAsked && cur.mission.status === 'working' && STEP_DONE.test((r.text.trim() || cur.lastChefText).trim())) {
+      if (FRESH) this.renew(cur, 'étape terminée');
+      else if (l) l.proc.send('Passe à l’étape suivante du déroulé.');
+      return;
+    }
     if (!r.ok && !cur.stopAsked && cur.mission.status === 'working') {
       const e = resultError(r.subtype, r.text);
       if (e.limit ? this.chefLimited(cur, r.text) : this.chefCrashed(cur, e.reason)) return;
@@ -1015,7 +1150,7 @@ export class Bureau {
     m.endedAt = now;
     if (cur.busySince) m.workMs += now - cur.busySince;
     cur.busySince = null;
-    if (text) m.final = text.slice(0, 20000);
+    if (text) m.final = text.replace(STEP_MARK, '').trimEnd().slice(0, 20000);
     // la consommation de la demande, en dernière ligne du rapport
     const conso = usageLine(m.usage);
     if (conso && m.final !== undefined && !m.final.includes('\nConsommation : ')) m.final = `${m.final.trimEnd()}\n\n${conso}`;
@@ -1733,6 +1868,16 @@ export class Bureau {
       toValidate: cur && cur.mission.status !== 'working' ? (/À valider\s*:\s*(.+)$/im.exec(last)?.[1] ?? '') : '',
       missions: Object.fromEntries(this.state.missions.filter((m) => m.projectId === p.id && m.requestId).sort((a, b) => a.createdAt - b.createdAt)
         .map((m) => [m.requestId!, { missionId: m.id, working: m.status === 'working', ...(m.usage ? { tokens: tokensOf(totalUsage(m.usage)) } : {}) }])),
+      requests: this.state.missions.filter((m) => m.projectId === p.id).sort((a, b) => b.createdAt - a.createdAt).map((m) => {
+        const t = m.usage ? totalUsage(m.usage) : null;
+        const all = t ? tokensOf(t) : 0;
+        const top = m.usage ? Object.values(m.usage.byAgent).sort((a, b) => b.tokens - a.tokens)[0] : undefined;
+        return {
+          missionId: m.id, id: m.requestId ?? '', title: m.title, at: m.createdAt, status: m.status,
+          step: (m.requestId && rows?.find((r) => r.id === m.requestId)?.step) || '',
+          tokens: all, cacheReadPct: all && t ? Math.round((t.cacheRead / all) * 100) : 0, top: top ? { name: top.name, tokens: top.tokens } : null,
+        };
+      }),
     };
   }
 

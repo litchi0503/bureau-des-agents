@@ -208,6 +208,24 @@ export interface ProjectInfo {
 /** Une ligne du carnet de Max. */
 export interface BacklogRow { id: string; title: string; step: string; state: string; wait: string }
 
+/** Une demande du projet suivie par le bureau (liste du Carnet), avec sa consommation. */
+export interface CarnetRequest {
+  missionId: string;
+  /** le numéro de la demande (D-001…), ou '' pour une ancienne demande sans numéro */
+  id: string;
+  title: string;
+  at: number;
+  /** l'étape lue dans le carnet (si la demande y est), sinon '' */
+  step: string;
+  status: MissionStatus;
+  /** total des jetons (Max et ses agents, toutes les séances) */
+  tokens: number;
+  /** la part de relecture de contexte, en % */
+  cacheReadPct: number;
+  /** l'agent le plus coûteux : son nom et ses jetons */
+  top: { name: string; tokens: number } | null;
+}
+
 /** Le carnet d'un projet, tel que l'écran « Carnet » l'affiche. */
 export interface CarnetInfo {
   projectId: string;
@@ -227,6 +245,8 @@ export interface CarnetInfo {
   toValidate: string;
   /** les demandes passées du carnet (N° → mission), pour « Rejouer » et « Reprendre » */
   missions: Record<string, { missionId: string; working: boolean; tokens?: number }>;
+  /** toutes les demandes du projet suivies par le bureau, de la plus récente à la plus ancienne */
+  requests: CarnetRequest[];
 }
 
 /** La pause café en cours : quelle demande, et quand elle reprend (ms). */

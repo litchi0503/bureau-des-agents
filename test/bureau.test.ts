@@ -251,6 +251,10 @@ test('Longue séance : avertissement avant de la reprendre, « Reprendre quand m
   await until(done(b));
   delete process.env.FAKE_CONTEXT;
   const m = b.current!.mission;
+  // une ancienne demande, sans etat.md (au-delà de 80 000 jetons, le bureau a demandé etat.md : on l'efface)
+  await until(() => existsSync(path.join(m.folder, 'etat.md')));
+  await new Promise((r) => setTimeout(r, 100));
+  rmSync(path.join(m.folder, 'etat.md'));
   assert.equal(m.contextTokens, 200010);
   // un message dans la mission terminée : gardé, rien n'est envoyé, le bureau demande
   assert.match(String(b.say('Et la suite ?')), /environ 200\s000 jetons/);

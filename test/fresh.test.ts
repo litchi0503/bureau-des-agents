@@ -1,0 +1,183 @@
+// Corrections 4 : Max repart à neuf entre deux étapes (etat.md), au seuil de 80 000 jetons et après une validation.
+// Avec le faux « claude » (test/fake/claude.mjs) : rien n'est dépensé.
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { ServerMsg } from '../shared/protocol.ts';
+
+const root = mkdtempSync(path.join(os.tmpdir(), 'bureau-fresh-'));
+process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
+const argsFile = path.join(root, 'args.jsonl');
+process.env.FAKE_ARGS_FILE = argsFile;
+const { Bureau } = await import('../server/bureau.ts');
+const fake = { path: path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake', 'claude.mjs'), version: '2.1.327' };
+const opened: InstanceType<typeof Bureau>[] = [];
+after(() => { for (const b of opened) b.shutdown(); rmSync(root, { recursive: true, force: true }); });
+
+async function until(ok: () => boolean, ms = 8000) {
+  const t0 = Date.now();
+  while (!ok()) {
+    if (Date.now() - t0 > ms) throw new Error('délai dépassé');
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
+async function office(name: string) {
+  const msgs: ServerMsg[] = [];
+  const b = new Bureau(fake, (m) => msgs.push(m), path.join(root, name));
+  await b.init();
+  opened.push(b);
+  return { b, msgs };
+}
+
+/** Les séances du faux claude : leurs messages, dans l'ordre (le premier message de chacune). */
+function sessions(): { id: string; texts: string[] }[] {
+  const dir = path.join(root, 'claude', 'projects', 'fake');
+  return readdirSync(dir).map((f) => ({ id: f.replace(/\.jsonl$/, ''), texts: readFileSync(path.join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).text as string) }));
+}
+const launches = () => (existsSync(argsFile) ? readFileSync(argsFile, 'utf8') : '').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]).filter((a) => a.includes('stream-json') && a.includes('--input-format'));
+
+test('Fin d’étape : Max écrit etat.md, le bureau ouvre une séance neuve qui contient etat.md et pas l’historique', async () => {
+  const { b, msgs } = await office('etape');
+  const before = launches().length;
+  await b.start('Première étape ETAPE : fais le point SECRET-HISTOIRE');
+  await until(() => b.current?.mission.status === 'done');
+  const m = b.current!.mission;
+  const l = launches().slice(before);
+  assert.equal(l.length, 2, 'deux séances : la première, puis une neuve');
+  assert.ok(!l[1].includes('--resume'), 'la séance neuve ne reprend pas l’ancienne');
+  const fresh = sessions().find((x) => x.id === m.sessionId)!;
+  assert.match(fresh.texts[0], /\[Nouvelle séance\]/);
+  assert.match(fresh.texts[0], /ETAT-OK/, 'etat.md est dans la nouvelle séance');
+  assert.match(fresh.texts[0], /Passe à l’étape suivante/);
+  assert.equal(fresh.texts.length, 1, 'rien d’autre de l’ancienne séance');
+  // pour ton patron : même demande, et la ligne « [Étape terminée] » n'apparaît pas
+  const says = msgs.filter((x): x is Extract<ServerMsg, { t: 'ev' }> => x.t === 'ev' && x.ev.k === 'say').map((x) => (x.ev as { text: string }).text);
+  assert.ok(says.length >= 2);
+  assert.ok(says.every((t) => !t.includes('[Étape terminée]')));
+  assert.ok(!(m.final ?? '').includes('[Étape terminée]'));
+  assert.equal(b.current!.mission.id, m.id);
+
+  // une validation (ou une réponse) : encore une séance neuve, avec etat.md et le dernier message complet de Max
+  const sid = m.sessionId;
+  b.say('Valider');
+  await until(() => b.current?.mission.status === 'done' && b.current.mission.sessionId !== sid);
+  const third = sessions().find((x) => x.id === b.current!.mission.sessionId)!;
+  assert.match(third.texts[0], /ETAT-OK/);
+  assert.match(third.texts[0], /Ton dernier message à ton patron/);
+  assert.match(third.texts[0], /Message de ton patron : Valider/);
+  assert.doesNotMatch(third.texts[0], /SECRET-HISTOIRE.*SECRET-HISTOIRE/s, 'pas l’historique de la séance');
+});
+
+test('Seuil : au-delà de 80 000 jetons, le bureau demande etat.md, puis Max repart à neuf', async () => {
+  process.env.FAKE_CONTEXT = '90000';
+  try {
+    const { b } = await office('seuil');
+    const before = launches().length;
+    await b.start('Une longue demande');
+    // le bureau demande etat.md ; le tour de Max peut finir avant de le lire : etat.md arrive au tour suivant
+    await until(() => b.current?.mission.status === 'done' && existsSync(path.join(b.current.mission.folder, 'etat.md')), 10000);
+    const first = sessions().find((x) => x.texts[0] === 'Une longue demande')!;
+    assert.ok(first.texts.some((t) => /dépasse 80 000 jetons/.test(t)), 'le bureau a demandé etat.md');
+    b.say('La suite');
+    await until(() => b.current?.mission.status === 'done' && launches().length - before === 2, 10000);
+    const fresh = sessions().find((x) => x.id === b.current!.mission.sessionId)!;
+    assert.match(fresh.texts[0], /\[Nouvelle séance\]/);
+    assert.match(fresh.texts[0], /ETAT-OK/);
+  } finally { delete process.env.FAKE_CONTEXT; }
+});
+
+test('Reprise : le bouton Reprendre repart de etat.md, même si l’ancienne séance a été effacée', async () => {
+  const { b } = await office('reprise-etat');
+  await b.start('Démarre ETAPE');
+  await until(() => b.current?.mission.status === 'done');
+  const m = b.current!.mission;
+  b.close();
+  rmSync(path.join(root, 'claude', 'projects', 'fake', `${m.sessionId}.jsonl`));
+  assert.equal(await b.resume(m.id, { check: true }), true, 'pas d’avertissement ni d’échec : etat.md suffit');
+  const before = launches().length;
+  b.say('On continue');
+  await until(() => b.current?.mission.status === 'done' && launches().length > before);
+  assert.ok(!launches().at(-1)!.includes('--resume'));
+  const s = sessions().find((x) => x.id === b.current!.mission.sessionId)!;
+  assert.match(s.texts[0], /ETAT-OK/);
+  assert.match(s.texts[0], /Message de ton patron : On continue/);
+});
+
+test('Carnet : la liste des demandes du projet, avec leur consommation (la plus récente d’abord)', async () => {
+  process.env.FAKE_CONTEXT = '5000';
+  try {
+    const { b } = await office('carnet-conso');
+    const dir = path.join(root, 'depot-conso');
+    const { execFileSync } = await import('node:child_process');
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    mkdirSync(dir, { recursive: true });
+    const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+    g('init', '-q', '-b', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 't@example.invalid');
+    writeFileSync(path.join(dir, 'README.md'), '# t\n'); g('add', '.'); g('commit', '-q', '-m', 'départ');
+    await b.addProject(dir);
+    const p = (await b.projectList())[0];
+    await b.updateProject(p.id, { chain: false, backlogFile: 'BACKLOG-libre.md' });
+    await b.start('Première demande', { projectId: p.id });
+    await until(() => b.current?.mission.status === 'done');
+    await b.start('Deuxième demande', { projectId: p.id });
+    await until(() => b.current?.mission.status === 'done');
+    const c = await b.carnet(p.id);
+    assert.equal(c.rows, null, 'le carnet du dépôt n’a pas de tableau lisible');
+    assert.equal(c.requests.length, 2, 'la liste ne dépend pas du format du carnet');
+    assert.deepEqual(c.requests.map((r) => r.id), ['D-002', 'D-001']);
+    assert.ok(c.requests[0].tokens > 0);
+    assert.ok(c.requests[0].cacheReadPct > 90);
+    assert.equal(c.requests[0].top?.name, 'Max');
+  } finally { delete process.env.FAKE_CONTEXT; }
+});
+
+test('Demande arrêtée ou plantée : sa consommation est gardée, et refaite depuis l’enregistrement si elle manque', async () => {
+  process.env.FAKE_CONTEXT = '7000';
+  try {
+    const { b } = await office('conso-arret');
+    await b.start('Une demande puis une attente');
+    await until(() => (b.current?.mission.usage ? Object.keys(b.current.mission.usage.byModel).length > 0 : false));
+    const id = b.current!.mission.id;
+    b.say('SILENCE');
+    b.close();
+    const m = b.missions().find((x) => x.id === id)!;
+    assert.equal(m.status, 'stopped');
+    assert.ok(m.usage && Object.values(m.usage.byAgent).some((a) => a.tokens > 0), 'gardée à l’arrêt');
+    // le bureau coupé avant la sauvegarde : la conso manque dans l'état, elle est refaite au démarrage
+    delete m.usage;
+    b.shutdown();
+    const again = new Bureau(fake, () => {}, path.join(root, 'conso-arret'));
+    await again.init();
+    opened.push(again);
+    const m2 = again.missions().find((x) => x.id === m.id)!;
+    assert.ok(m2.usage && m2.usage.byAgent.chef.tokens >= 7000);
+  } finally { delete process.env.FAKE_CONTEXT; }
+});
+
+test('Étape du carnet : quand Max passe à l’étape suivante, le bureau lui demande etat.md avant la séance neuve', async () => {
+  const { b, msgs } = await office('etape-carnet');
+  const dir = path.join(root, 'depot-etape');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(dir, { recursive: true });
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+  g('init', '-q', '-b', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 't@example.invalid');
+  writeFileSync(path.join(dir, 'README.md'), '# t\n'); g('add', '.'); g('commit', '-q', '-m', 'départ');
+  await b.addProject(dir);
+  const p = (await b.projectList())[0];
+  await b.updateProject(p.id, { chain: false });
+  // Max travaille encore (SILENCE) quand il change l'étape : le bureau lui demande etat.md, puis le relance à neuf
+  await b.start('Analyse CARNET:Recherche SILENCE', { projectId: p.id });
+  const sid = () => b.current?.mission.sessionId;
+  await until(() => msgs.some((x) => x.t === 'ev' && x.ev.k === 'note' && /Questions → Recherche/.test((x.ev as { text: string }).text)));
+  const first = sid();
+  await until(() => b.current?.mission.status === 'done' && sid() !== first);
+  const old = sessions().find((x) => x.id === first)!;
+  assert.ok(old.texts.some((t) => /Tu passes de l’étape « Questions » à « Recherche »/.test(t)));
+  const fresh = sessions().find((x) => x.id === sid())!;
+  assert.match(fresh.texts[0], /ETAT-OK/);
+});

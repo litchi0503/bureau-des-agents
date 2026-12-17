@@ -1,5 +1,5 @@
 // Les projets (travailler dans un dossier existant) et le carnet de Max, projet par projet.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ProjectInfo } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
 import { resumeMission } from '../net/link.ts';
@@ -95,15 +95,37 @@ const ACCESS: [ProjectInfo['access'], string, string][] = [
   ['push', 'Code + push', 'Pousse sa branche, merge vers la base si tout est vert'],
 ];
 
+/** Les champs de la fiche que « Enregistrer » envoie (le reste est calculé par le serveur, ou enregistré tout de suite). */
+const editable = (x: ProjectInfo) => ({ name: x.name, path: x.path, access: x.access, base: x.base, forbidden: x.forbidden, commands: x.commands, readFirst: x.readFirst, backlogFile: x.backlogFile });
+const same = (a: ProjectInfo, b: ProjectInfo) => JSON.stringify(editable(a)) === JSON.stringify(editable(b));
+
 function ProjectSheet({ p }: { p: ProjectInfo }) {
   const send = useOffice((s) => s.send);
   const [d, setD] = useState<ProjectInfo>(p);
   const [pick, setPick] = useState(false);
   const [newForbidden, setNewForbidden] = useState('');
   const [newRead, setNewRead] = useState('');
-  useEffect(() => setD(p), [p]);
-  const dirty = JSON.stringify({ ...d, busy: 0 }) !== JSON.stringify({ ...p, busy: 0 });
-  const save = () => { sfx('click'); send({ t: 'project_update', id: p.id, patch: { name: d.name, path: d.path, access: d.access, base: d.base, forbidden: d.forbidden, commands: d.commands, readFirst: d.readFirst, backlogFile: d.backlogFile } }); };
+  // la fiche revient du serveur (après un enregistrement, ou à chaque mise à jour de la liste) : on ne jette pas
+  // ce que tu es en train de changer, on reprend seulement ce que le serveur calcule
+  const prev = useRef(p);
+  useEffect(() => {
+    const before = prev.current;
+    prev.current = p;
+    setD((cur) => (same(cur, before) ? p : { ...p, ...editable(cur) }));
+  }, [p]);
+  // un nom tapé dans « + ajouter » sans appuyer sur Entrée compte aussi
+  const pendingRead = newRead.trim();
+  const pendingForbidden = newForbidden.trim();
+  const full: ProjectInfo = {
+    ...d,
+    readFirst: pendingRead && !d.readFirst.includes(pendingRead) ? [...d.readFirst, pendingRead] : d.readFirst,
+    forbidden: pendingForbidden && !d.forbidden.includes(pendingForbidden) ? [...d.forbidden, pendingForbidden] : d.forbidden,
+  };
+  const dirty = !same(full, p);
+  // pendant une demande, seul l'accès se change (le serveur refuse le reste)
+  const onlyAccess = same({ ...full, access: p.access }, p);
+  const canSave = dirty && (!p.busy || onlyAccess);
+  const save = () => { sfx('click'); send({ t: 'project_update', id: p.id, patch: editable(full) }); setNewRead(''); setNewForbidden(''); };
   const base = d.base;
   return (
     <>
@@ -115,9 +137,12 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
         </div>
       </div>
       <div className="proj-body">
+        {p.busy && <div className="lock-banner" role="status"><span aria-hidden="true">🔒</span><span>Réglages verrouillés pendant une demande : ils compteront pour la prochaine. Seul l’accès de l’équipe reste modifiable.</span></div>}
+        <fieldset className="plain-fieldset" disabled={p.busy}>
         <h4 className="set-sec">Dossier</h4>
         <div className="kv2"><span>Emplacement</span><div className="row grow"><input value={tilde(d.path)} onChange={(e) => setD({ ...d, path: e.target.value })} aria-label="Emplacement du projet" /><button className="btn small" onClick={() => setPick(!pick)}>Choisir…</button></div></div>
         {pick && <Picker start={d.path} onPick={(x) => { setD({ ...d, path: x }); setPick(false); }} />}
+        </fieldset>
         <h4 className="set-sec">Accès de l’équipe</h4>
         <div className="access" role="radiogroup" aria-label="Accès de l’équipe">
           {ACCESS.map(([v, l, sub]) => (
@@ -128,6 +153,7 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
           ))}
         </div>
         {!p.isGit && <p className="small muted">Ce dossier n’est pas un dépôt git : lecture seule.</p>}
+        <fieldset className="plain-fieldset" disabled={p.busy}>
         {p.isGit && (
           <>
             <h4 className="set-sec">Git</h4>
@@ -162,6 +188,7 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
           {d.readFirst.map((f) => <button key={f} className="chip" onClick={() => setD({ ...d, readFirst: d.readFirst.filter((x) => x !== f) })}>{f} ✕</button>)}
           <input className="mini" value={newRead} placeholder="+ ajouter" onChange={(e) => setNewRead(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && newRead.trim()) { setD({ ...d, readFirst: [...d.readFirst, newRead.trim()] }); setNewRead(''); } }} />
         </div>
+        </fieldset>
         <h4 className="set-sec">Enchaîner les demandes</h4>
         <label className="toggle-line">
           <input type="checkbox" checked={p.chain !== false} onChange={(e) => { sfx('click'); send({ t: 'project_update', id: p.id, patch: { chain: e.target.checked } }); }} />
@@ -175,16 +202,58 @@ function ProjectSheet({ p }: { p: ProjectInfo }) {
             : p.serena ? `Activé (Serena ${SERENA_VERSION}) : le chercheur, le développeur et le relecteur trouvent une fonction et ses appels sans lire les fichiers entiers. Lecture seule.`
               : `Désactivé. Serena ${SERENA_VERSION} aide l’équipe à lire le code par symbole, pour économiser du contexte.`}</span>
         </label>
+        <fieldset className="plain-fieldset" disabled={p.busy}>
         <h4 className="set-sec">Fichier carnet</h4>
         <div className="kv2"><span>Carnet</span><input value={d.backlogFile} placeholder="(celui du bureau)" onChange={(e) => setD({ ...d, backlogFile: e.target.value })} aria-label="Fichier carnet dans le dépôt" /></div>
         <p className="small muted">Vide : le carnet du bureau (Projets/{p.name}/carnet.md). Un fichier du dépôt (docs/agent/BACKLOG.md…) : Max le lit et l’écrit dans son format.</p>
+        </fieldset>
         <div className="row proj-save">
           <button className="btn ghost small" onClick={() => { if (window.confirm(`Retirer ${p.name} des projets du bureau ? (Ses fichiers ne sont pas touchés.)`)) send({ t: 'project_remove', id: p.id }); }}>Retirer ce projet</button>
-          <button className="btn" disabled={!dirty} onClick={() => setD(p)}>Annuler</button>
-          <button className="btn primary" disabled={!dirty || p.busy} onClick={save}>Enregistrer</button>
+          <button className="btn" disabled={!dirty} onClick={() => { setD(p); setNewRead(''); setNewForbidden(''); }}>Annuler</button>
+          <button className="btn primary" disabled={!canSave} title={dirty && !canSave ? 'Une demande est en cours : seul l’accès se change maintenant.' : undefined} onClick={save}>Enregistrer</button>
         </div>
       </div>
     </>
+  );
+}
+
+const REQ_PAGE = 8;
+const STATUS_TEXT: Record<string, string> = { working: 'En cours', done: 'Terminée', stopped: 'Arrêtée', error: 'En erreur' };
+const STATUS_COLOR: Record<string, string> = { working: '#3ddc97', done: '#9aa3b5', stopped: '#c8a27a', error: '#ff6b6b' };
+
+/** Les demandes du projet suivies par le bureau, avec leur consommation (quel que soit le format du carnet). */
+function RequestList({ carnet }: { carnet: NonNullable<ReturnType<typeof useOffice.getState>['carnet']> }) {
+  const [page, setPage] = useState(0);
+  const list = carnet.requests ?? [];
+  const pages = Math.max(1, Math.ceil(list.length / REQ_PAGE));
+  const p = Math.min(page, pages - 1);
+  if (!list.length) return null;
+  return (
+    <section className="req-list" aria-label="Les demandes suivies par le bureau">
+      <h4 className="set-sec">Les demandes <span className="muted small">({list.length}, la plus récente d’abord)</span></h4>
+      <div className="req-table" role="table">
+        <div className="req-row req-head" role="row"><span>N°</span><span>Demande</span><span>Date</span><span>Étape</span><span>État</span><span title="Les jetons de toute la demande : Max et ses agents">Conso</span><span title="La part des jetons relus depuis le cache (le contexte relu à chaque action)">Relecture</span><span>Le plus coûteux</span></div>
+        {list.slice(p * REQ_PAGE, p * REQ_PAGE + REQ_PAGE).map((r) => (
+          <div key={r.missionId} className="req-row" role="row">
+            <code data-k="N°">{r.id || '—'}</code>
+            <b data-k="Demande">{r.title}</b>
+            <span data-k="Date" className="muted">{fmtDate(r.at)}</span>
+            <span data-k="Étape">{r.step || '—'}</span>
+            <span data-k="État" className="dot-state" style={{ ['--c' as string]: STATUS_COLOR[r.status] }}>{STATUS_TEXT[r.status] ?? r.status}</span>
+            <span data-k="Conso">{r.tokens ? shortTokens(r.tokens) : '—'}</span>
+            <span data-k="Relecture" className="muted">{r.tokens ? `${r.cacheReadPct} %` : '—'}</span>
+            <span data-k="Le plus coûteux" className="muted">{r.top ? `${r.top.name} (${shortTokens(r.top.tokens)})` : '—'}</span>
+          </div>
+        ))}
+      </div>
+      {pages > 1 && (
+        <div className="row pager">
+          <button className="btn small" disabled={p <= 0} onClick={() => setPage(p - 1)}>← Plus récentes</button>
+          <span className="small muted">page {p + 1} sur {pages}</span>
+          <button className="btn small" disabled={p + 1 >= pages} onClick={() => setPage(p + 1)}>Plus anciennes →</button>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -220,6 +289,7 @@ export function CarnetRoom({ projectId }: { projectId: string }) {
         )}
         {!carnet ? <p className="muted">Ouverture…</p> : (
           <>
+            <RequestList carnet={carnet} />
             <h4 className="set-sec">En cours</h4>
             {carnet.current ? (
               <div className="carnet-now">
