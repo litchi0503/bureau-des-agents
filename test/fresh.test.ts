@@ -412,3 +412,23 @@ test('Corrections 6 A7 : supprimer ou écraser un fichier suivi par Git demande 
   b.answer(asks()[3].requestId, false); await r4;
   b.stop();
 });
+
+test('Corrections 6 B9 : le pôle Communication (communicant), ses outils, ses compétences listées, et ses fiches en lecture seule', async () => {
+  const { agentsJson, COMM_SKILLS_DIR, chefPrompt } = await import('../server/team.ts');
+  const { defaultSettings } = await import('../shared/settings.ts');
+  const s = defaultSettings();
+  assert.deepEqual([s.team.communication.model, s.team.communication.effort, s.team.communication.places], ['sonnet', 'medium', 3]);
+  const team = JSON.parse(agentsJson(s));
+  const c = team.communicant;
+  assert.deepEqual(c.tools, ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch']);
+  assert.match(c.description, /^Communication : posts Instagram, Facebook et LinkedIn/);
+  assert.match(c.prompt, /ne publies jamais/);
+  assert.match(c.prompt, /linkedin\.md/);
+  assert.match(chefPrompt('', s), /communicant \(pôle Communication\)/);
+  const { b } = await office('communication');
+  await b.start('SILENCE trois posts');
+  await until(() => !!b.current?.live?.norm.started);
+  const r = await b.onHook({ tool_name: 'Write', tool_input: { file_path: path.join(COMM_SKILLS_DIR, 'linkedin.md'), content: 'x' } });
+  assert.equal(r.exit, 2);
+  b.stop();
+});

@@ -14,7 +14,7 @@ import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
 import type { AgentState, ClaudeInfo, MemInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
-import { agentsJson, ALWAYS_ALLOWED, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
+import { agentsJson, ALWAYS_ALLOWED, COMM_SKILLS_DIR, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
 import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
 import { checkReviewBash, checkReviewWrite } from './policy.ts';
 import { guardDecision } from './guard.ts';
@@ -1137,7 +1137,8 @@ export class Bureau {
     const from = cur.mission.contextFrom ? this.mission(cur.mission.contextFrom) : null;
     // Serena (expérimental) : lancé sur le dossier du projet, seulement si la fiche du projet l'active
     const serenaDir = cur.brief?.serena ? this.project(cur.mission.projectId ?? '')?.path ?? null : null;
-    const addDirs = [...(cur.brief ? [cur.mission.folder, path.dirname(cur.brief.mapPath)] : []), ...(from && !cur.brief ? [from.folder] : [])];
+    // les fiches de compétences du pôle Communication : lisibles par l'équipe (le hook refuse toute écriture dedans)
+    const addDirs = [...(cur.brief ? [cur.mission.folder, path.dirname(cur.brief.mapPath)] : []), ...(from && !cur.brief ? [from.folder] : []), ...(existsSync(COMM_SKILLS_DIR) ? [COMM_SKILLS_DIR] : [])];
     // le Normalizer renvoie vers la mission courante ; « proc » est connu dès que la ligne suivante a tourné
     const norm: Normalizer = new Normalizer({
       emit: (ev) => { if (cur.live?.proc === proc) this.onEvent(cur, ev); },
@@ -1669,7 +1670,8 @@ export class Bureau {
       }
     } else {
       const file = String(input.file_path ?? input.notebook_path ?? '');
-      if (pole === 'relecture') why = checkReviewWrite(file);
+      if (file && path.resolve(file).startsWith(COMM_SKILLS_DIR + path.sep)) why = 'Les fiches de compétences du bureau se lisent, elles ne se modifient pas : écris dans le dossier de la demande.';
+      else if (pole === 'relecture') why = checkReviewWrite(file);
       why ??= this.projectWrite(cur, file);
     }
     if (!why) return withHintCtx(pass);
@@ -1736,7 +1738,7 @@ export class Bureau {
   /** Un appel Agent : le modèle du pôle (ou son repli), sa puissance, et une place libre. */
   private async hookAgent(cur: Current, input: Json, id: string): Promise<HookReply> {
     const role = roleOfType(String(input.subagent_type ?? ''));
-    if (role === 'renfort' || role === 'chef') return deny('Seuls les pôles du bureau peuvent être appelés : chercheur, designer, developpeur, relecteur, redacteur.');
+    if (role === 'renfort' || role === 'chef') return deny('Seuls les pôles du bureau peuvent être appelés : chercheur, designer, developpeur, relecteur, redacteur, communicant.');
     const pole = role;
     const s = this.settings;
     const conf = s.team[pole];

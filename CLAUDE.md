@@ -18,7 +18,7 @@ gardent l'extension `.ts`, et rien qui demande une vraie compilation (pas d'`enu
 
 - **`server/`** : `index.ts` (HTTP, WebSocket, sécurité, route `/hook`), `bureau.ts` (les missions, les fichiers, les versions, les places,
   le garde-fou, les projets), `claude.ts` (lance `claude -p` en stream-json et traduit sa sortie en événements du bureau), `team.ts`
-  (les six pôles et les consignes de Max : partie fixe en tête, pour le cache de prompt), `hook.ts` (le hook PreToolUse, relié au
+  (les sept pôles et les consignes de Max : partie fixe en tête, pour le cache de prompt), `hook.ts` (le hook PreToolUse, relié au
   serveur par un jeton), `policy.ts` (interdits git, Relecture, lecture seule), `guard.ts` (la règle du garde-fou), `watchdog.ts`
   (bloqué, planté), `history.ts` (l'historique des agents sur disque), `projects.ts` et `backlog.ts` (projets, carte, carnet),
   `telegram.ts`, `opener.ts` (ouvrir un dossier, WSL compris), `serena.ts` (uv présent ?, `.serena/` dans `.git/info/exclude`).

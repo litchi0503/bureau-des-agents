@@ -186,7 +186,7 @@ export const savePref = (key: string, v: unknown) => { try { localStorage.setIte
 /** Autant de chaises que de places, dans le bureau. */
 export function placesFrom(s: Settings) {
   if (!s?.team) return;
-  setPlaces({ recherche: s.team.recherche.places, design: s.team.design.places, code: s.team.code.places, relecture: s.team.relecture.places, redaction: s.team.redaction.places });
+  setPlaces({ recherche: s.team.recherche.places, design: s.team.design.places, code: s.team.code.places, relecture: s.team.relecture.places, redaction: s.team.redaction.places, communication: s.team.communication?.places ?? 3 });
 }
 
 const emptyChef = (): ChefView => ({ say: '', sayAt: 0, typing: '', thinkingAt: 0, act: null, acts: [] });

@@ -6,9 +6,9 @@
  * Les pôles du bureau. « chef » = Max, l'agent principal, celui à qui tu parles.
  * (Les anciennes missions peuvent contenir « analyse » : il est rangé dans Recherche, voir normRole.)
  */
-export type Role = 'chef' | 'recherche' | 'design' | 'code' | 'relecture' | 'redaction' | 'renfort';
+export type Role = 'chef' | 'recherche' | 'design' | 'code' | 'relecture' | 'redaction' | 'communication' | 'renfort';
 
-/** Les six pôles qu'on règle (le renfort, c'est un agent inconnu du bureau). */
+/** Les sept pôles qu'on règle (le renfort, c'est un agent inconnu du bureau). */
 export type Pole = Exclude<Role, 'renfort'>;
 
 /** Ce que fait un agent à un instant : sert à l'animation, à l'icône et à la bulle. */

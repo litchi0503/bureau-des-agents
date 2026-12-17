@@ -45,6 +45,7 @@ export const PRESET_TEAMS: Record<PresetId, Record<Pole, PoleSettings>> = {
     code: P('opus', 'xhigh', 1, 'sonnet'),
     relecture: P('opus', 'high', 1, 'sonnet'),
     redaction: P('sonnet', 'medium', 1, 'haiku'),
+    communication: P('sonnet', 'medium', 3, 'haiku'),
   },
   econome: {
     chef: P('opus', 'high', 1, 'sonnet'),
@@ -53,6 +54,7 @@ export const PRESET_TEAMS: Record<PresetId, Record<Pole, PoleSettings>> = {
     code: P('sonnet', 'xhigh', 1, 'haiku'),
     relecture: P('sonnet', 'medium', 1, 'haiku'),
     redaction: P('haiku', 'medium', 1, 'none'),
+    communication: P('sonnet', 'low', 1, 'haiku'),
   },
   maximum: {
     chef: P('fable', 'xhigh', 1, 'opus'),
@@ -61,6 +63,7 @@ export const PRESET_TEAMS: Record<PresetId, Record<Pole, PoleSettings>> = {
     code: P('fable', 'max', 1, 'opus'),
     relecture: P('fable', 'max', 1, 'opus'),
     redaction: P('fable', 'xhigh', 1, 'opus'),
+    communication: P('fable', 'xhigh', 3, 'opus'),
   },
 };
 
@@ -144,7 +147,7 @@ export function defaultSettings(): Settings {
   return { team: cloneTeam(PRESET_TEAMS.equilibre), permission: 'auto', guard: { ...DEFAULT_GUARD }, follow: { ...DEFAULT_FOLLOW, alerts: { ...DEFAULT_FOLLOW.alerts } }, lightSonnet: true, compactAt: DEFAULT_COMPACT };
 }
 
-const POLE_KEYS: Pole[] = ['chef', 'recherche', 'design', 'code', 'relecture', 'redaction'];
+const POLE_KEYS: Pole[] = ['chef', 'recherche', 'design', 'code', 'relecture', 'redaction', 'communication'];
 const isModel = (v: unknown): v is ModelId => MODELS.some((m) => m.id === v);
 const isEffort = (v: unknown): v is Effort => EFFORTS.some((e) => e.id === v);
 const pick = <T,>(v: unknown, ok: (x: unknown) => x is T, fallback: T): T => (ok(v) ? v : fallback);

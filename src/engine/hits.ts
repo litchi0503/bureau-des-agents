@@ -11,7 +11,7 @@ export type Hit =
   | { kind: 'cat'; label: string }
   | { kind: 'object'; id: string; label: string; role?: Role };
 
-const ZONE_SIGN: Record<string, string> = { recherche: 'RECHERCHE', code: 'CODE', design: 'DESIGN', redaction: 'RÉDACTION', relecture: 'RELECTURE', chef: 'CHEF' };
+const ZONE_SIGN: Record<string, string> = { recherche: 'RECHERCHE', code: 'CODE', design: 'DESIGN', redaction: 'RÉDACTION', communication: 'COMMUNICATION', relecture: 'RELECTURE', chef: 'CHEF' };
 
 function furnitureLabel(id: string, kind: string, role?: Role): string {
   switch (kind) {

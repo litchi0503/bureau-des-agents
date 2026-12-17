@@ -17,10 +17,10 @@ import { RefreshButton } from './Refresh.tsx';
 type Tab = 'team' | 'guard' | 'follow' | 'show';
 const TABS: [Tab, string][] = [['team', 'Équipe'], ['guard', 'Garde-fou'], ['follow', 'Suivi'], ['show', 'Spectacle']];
 
-const INI: Record<Pole, string> = { chef: 'M', recherche: 'R', design: 'D', code: 'C', relecture: 'L', redaction: 'É' };
+const INI: Record<Pole, string> = { chef: 'M', recherche: 'R', design: 'D', code: 'C', relecture: 'L', redaction: 'É', communication: 'O' };
 const ROLE_SUB: Record<Pole, string> = {
   chef: 'Chef et plan technique', recherche: 'Client, concurrents, docs', design: 'Maquettes, charte',
-  code: 'Développement', relecture: 'Tests, comparaison maquette', redaction: 'Cahier des charges, docs',
+  code: 'Développement', relecture: 'Tests, comparaison maquette', redaction: 'Cahier des charges, docs', communication: 'Posts, pubs, site vitrine',
 };
 
 export function SettingsPanel() {

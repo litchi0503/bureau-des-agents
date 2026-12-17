@@ -63,7 +63,7 @@ entreprise. Max le lit avant chaque mission, et l'équipe travaille pour toi, pa
   - L'imprimante : les fichiers rendus par l'équipe. La bibliothèque : tes missions passées.
   - Le serveur : Claude Code, le modèle, ton abonnement. L'horloge, la fenêtre (jour, soir, nuit)…
 - **Voir les sites créés par l'équipe dans un écran**, en version ordinateur ou téléphone, avec leur code et toutes leurs versions.
-- **Retrouver toute l'équipe** (👥) : les six pôles (Max, Recherche, Design, Code, Relecture, Rédaction), les outils Claude Code de
+- **Retrouver toute l'équipe** (👥) : les sept pôles (Max, Recherche, Design, Code, Relecture, Rédaction, Communication), les outils Claude Code de
   chacun, et l'historique de tous les agents passés au bureau, avec une recherche.
 - **Suivre chaque robot d'un coup d'œil** : une pastille au-dessus de sa tête (Travaille, Attend ta réponse, Pause café, Bloqué,
   Planté, Terminé). Un clic ouvre sa fiche : modèle, puissance, durée, frise des états, journal, rapport, bouton « Relancer ».
