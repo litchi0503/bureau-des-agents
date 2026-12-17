@@ -74,6 +74,12 @@ export interface MissionUsage {
  * Ce qui se passe dans le bureau. `who` vaut « chef » ou l'identifiant d'un agent de l'équipe
  * (l'identifiant de l'appel Agent qui l'a fait venir).
  */
+/**
+ * Pourquoi un agent est « bloqué » : il attend ta permission, une commande tourne depuis longtemps, son processus est
+ * arrêté, la pause mémoire, des services injoignables, ou (en dernier recours) aucune action depuis le délai réglé.
+ */
+export type BlockCause = 'permission' | 'command' | 'process' | 'memory' | 'services' | 'idle';
+
 export type OfficeEvent =
   | { k: 'start'; text: string }
   | { k: 'init'; model: string; auth: string }
@@ -103,7 +109,10 @@ export type OfficeEvent =
   /** une note du bureau dans le journal d'un agent (un appel refusé par le garde-fou, une relance…) */
   | { k: 'note'; who: string; text: string; level: 'info' | 'warn' | 'error' }
   /** un changement d'état noté par le bureau (bloqué, planté, en attente d'une place, pause café…) */
-  | { k: 'state'; who: string; state: AgentState; reason?: string }
+  /**
+   * l'état noté par le bureau ; pour « bloqué » : cause (pourquoi), since (depuis quand, ms), detail (la commande…)
+   */
+  | { k: 'state'; who: string; state: AgentState; reason?: string; cause?: BlockCause; since?: number; detail?: string }
   /** le modèle et la puissance d'un agent ; « from » = une bascule (le quota de l'autre modèle est plein) */
   | { k: 'model'; who: string; model: string; effort: string; from?: string; reason?: string }
   | { k: 'error'; message: string };
@@ -123,7 +132,8 @@ export interface ClaudeInfo { found: boolean; version?: string; path?: string }
 export interface VersionInfo { id: string; at: number; size: number; by: string }
 
 /** Une ligne de l'historique d'un agent : l'heure, le type, le détail, le modèle. */
-export interface HistLine { at: number; type: 'action' | 'erreur' | 'état' | 'modèle' | 'mission' | 'rapport' | 'message' | 'note'; detail: string; model?: string }
+/** full : la ligne entière, quand detail a été coupé (« … ») */
+export interface HistLine { at: number; type: 'action' | 'erreur' | 'état' | 'modèle' | 'mission' | 'rapport' | 'message' | 'note'; detail: string; full?: string; model?: string }
 
 /** Un passage d'un agent au bureau, dans l'historique sur disque (fenêtre 👥). */
 export interface HistEntry {
@@ -287,7 +297,8 @@ export type ClientMsg =
   | { t: 'replay'; missionId: string }
   | { t: 'settings'; settings: Partial<Settings> }
   /** le journal d'un agent (sa fiche), et une page de l'historique de l'équipe (👥) */
-  | { t: 'agent_log'; missionId: string; who: string }
+  /** le journal d'un agent : les « limit » derniers événements (200 par défaut) */
+  | { t: 'agent_log'; missionId: string; who: string; limit?: number }
   | { t: 'history_search'; q: string; page: number }
   /** les projets, le choix d'un dossier, le carnet */
   | { t: 'projects' }
@@ -328,7 +339,8 @@ export type ServerMsg =
   | { t: 'quota'; quota: Quota }
   | { t: 'settings'; settings: Settings }
   | { t: 'telegram'; status: TelegramStatus }
-  | { t: 'agent_log'; missionId: string; who: string; entry: HistEntry | null; lines: HistLine[] }
+  /** total : le nombre d'événements du journal ; error : il n'a pas pu être lu */
+  | { t: 'agent_log'; missionId: string; who: string; entry: HistEntry | null; lines: HistLine[]; total?: number; error?: string }
   | { t: 'history_page'; q: string; page: number; total: number; entries: HistEntry[] }
   | { t: 'projects'; list: ProjectInfo[] }
   | { t: 'browse'; path: string; parent: string | null; dirs: string[] }

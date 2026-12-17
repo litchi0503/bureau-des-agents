@@ -45,3 +45,40 @@ export function resultError(subtype: string, text: string): { reason: string; li
       : text.slice(0, 240) || `Erreur (${subtype}).`;
   return { reason, limit };
 }
+
+export interface BlockInput {
+  now: number;
+  /** délai réglé avant de dire « bloqué » (minutes) */
+  delayMin: number;
+  /** une permission demandée et sans réponse : la commande et depuis quand */
+  ask?: { detail: string; at: number } | null;
+  /** la plus ancienne commande commencée et pas finie */
+  act?: { detail: string; at: number } | null;
+  /** le processus de Claude Code existe encore */
+  running: boolean;
+  /** pause mémoire en cours, services injoignables */
+  memory?: boolean;
+  services?: string | null;
+  /** dernière action (ms) */
+  lastSeen: number;
+}
+
+export interface BlockInfo { cause: import('../shared/protocol.ts').BlockCause; text: string; since: number; detail?: string }
+
+const shortCmd = (t: string) => { const x = t.replace(/\s+/g, ' ').trim(); return x.length > 80 ? `${x.slice(0, 79)}…` : x; };
+
+/**
+ * Pourquoi un agent est bloqué, dans l'ordre : processus arrêté, pause mémoire, services injoignables, permission
+ * attendue, commande longue, et en dernier recours aucune action depuis le délai réglé ; null s'il ne l'est pas.
+ */
+export function blockReason(i: BlockInput): BlockInfo | null {
+  const min = (at: number) => Math.max(1, Math.floor((i.now - at) / 60_000));
+  const late = (at: number) => i.now - at >= i.delayMin * 60_000;
+  if (!i.running) return { cause: 'process', text: 'Processus arrêté', since: i.lastSeen };
+  if (i.memory) return { cause: 'memory', text: 'Pause mémoire', since: i.now };
+  if (i.services) return { cause: 'services', text: `Services injoignables : ${i.services}`, since: i.now, detail: i.services };
+  if (i.ask && late(i.ask.at)) return { cause: 'permission', text: `Attend ta permission : ${shortCmd(i.ask.detail)}`, since: i.ask.at, detail: i.ask.detail };
+  if (i.act && late(i.act.at)) return { cause: 'command', text: `Commande en cours depuis ${min(i.act.at)} min : ${shortCmd(i.act.detail)}`, since: i.act.at, detail: i.act.detail };
+  if (!i.ask && !i.act && late(i.lastSeen)) return { cause: 'idle', text: `Aucune action depuis ${min(i.lastSeen)} min`, since: i.lastSeen };
+  return null;
+}

@@ -50,3 +50,17 @@ test('Max n’est pas « bloqué » tant que son équipe a de l’activité', ()
   assert.equal(blockedFor(t0 + 36 * MIN, last, 10, false), 11);
   assert.equal(chefLastActivity(new Map(), t0), t0);
 });
+
+test('Bloqué dit toujours pourquoi : processus, mémoire, services, permission, commande, puis inactivité', async () => {
+  const { blockReason } = await import('../server/watchdog.ts');
+  const now = 10 * 60 * 60_000;
+  const base = { now, delayMin: 10, running: true, lastSeen: now - 30 * 60_000 };
+  assert.equal(blockReason({ ...base, running: false })?.text, 'Processus arrêté');
+  assert.equal(blockReason({ ...base, memory: true })?.cause, 'memory');
+  assert.match(blockReason({ ...base, services: 'Redis injoignable sur 127.0.0.1:6379' })!.text, /Redis injoignable/);
+  assert.equal(blockReason({ ...base, ask: { detail: 'git push', at: now - 11 * 60_000 } })?.text, 'Attend ta permission : git push');
+  assert.equal(blockReason({ ...base, act: { detail: 'npm test', at: now - 12 * 60_000 } })?.text, 'Commande en cours depuis 12 min : npm test');
+  assert.equal(blockReason({ ...base, act: { detail: 'npm test', at: now - 2 * 60_000 } }), null, 'une commande récente : pas bloqué');
+  assert.equal(blockReason(base)?.text, 'Aucune action depuis 30 min');
+  assert.equal(blockReason({ ...base, lastSeen: now - 60_000 }), null);
+});

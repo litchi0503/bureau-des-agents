@@ -27,7 +27,7 @@ import type { ProjectBrief } from './team.ts';
 import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
 import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
-import { blockedFor, chefLastActivity, crashReason, resultError } from './watchdog.ts';
+import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
 import { addUsage, CONTEXT_ALERT, emptyUsage, tokensOf, totalUsage, usageLine } from '../shared/usage.ts';
 
@@ -148,7 +148,7 @@ interface State {
   replies?: Reply[];
 }
 /** Une permission demandée par le bureau (hook) : on attend la réponse de ton patron. */
-interface HookAsk { cur: Current; who: string; asks: Ask[]; resolve: (r: 'once' | 'request' | 'no') => void; timer: NodeJS.Timeout }
+interface HookAsk { cur: Current; who: string; asks: Ask[]; resolve: (r: 'once' | 'request' | 'no') => void; timer: NodeJS.Timeout; at?: number; detail?: string }
 /** au-delà, une permission sans réponse est refusée (le hook attend au plus 30 min) */
 const ASK_WAIT_MS = 28 * 60 * 1000;
 
@@ -213,6 +213,10 @@ interface Current {
   step?: string;
   /** le début de la dernière pause café de cette demande (ms) */
   pausedAt?: number;
+  /** les services du projet trouvés injoignables à la dernière vérification (texte du bandeau), ou null */
+  servicesDown?: string | null;
+  /** pourquoi chaque agent est noté « bloqué » (pour ne le dire qu'une fois par raison) */
+  blocks: Map<string, { cause: string; text: string; detail?: string }>;
   /** les agents partis sans finir (planté, pause, interruption), pas encore repris par un autre */
   unfinished: Map<string, { role: Role; task: string; name: string }>;
 }
@@ -224,7 +228,7 @@ function newCurrent(mission: MissionInfo, extra: Partial<Current> = {}): Current
   return {
     mission, log: [], live: null, names: new Set(), watcher: null, fileTimers: new Map(), idleTimer: null,
     busySince: null, stopAsked: false, lastChefText: '', slots: new Map(), waiters: [], models: new Map(),
-    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), unfinished: new Map(), ...extra,
+    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), unfinished: new Map(), blocks: new Map(), ...extra,
   };
 }
 
@@ -273,6 +277,10 @@ export class Bureau {
   hookUrl = '';
   /** les permissions demandées par le bureau, en attente de ta réponse */
   private hookAsks = new Map<string, HookAsk>();
+  /** la pause mémoire en cours (au-dessus du seuil réglé), ou null */
+  memPause: { since: number; pct: number } | null = null;
+  /** les services injoignables du projet de la demande (« Redis injoignable sur 127.0.0.1:6379 »…), ou null */
+  private servicesDown(cur: Current): string | null { return cur.servicesDown ?? null; }
   /** les modèles dont le quota est plein, jusqu'à quand (ms) */
   private limits = new Map<ModelId, number>();
   /** l'historique des agents, sur le disque */
@@ -1300,7 +1308,8 @@ export class Bureau {
     this.histChain = this.histChain.then(() => this.history.add(m, ev, at, (w) => cur.models.get(w))).catch(() => {});
     // un agent noté « bloqué » qui se remet à bouger
     const who = 'who' in ev && typeof ev.who === 'string' ? ev.who : ev.k === 'hire' ? ev.id : '';
-    if (who && ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model' && cur.states.get(who) === 'blocked') {
+    if (who && ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model' && ev.k !== 'usage' && cur.states.get(who) === 'blocked') {
+      cur.blocks.delete(who);
       cur.states.set(who, 'working');
       this.record(cur, { k: 'state', who, state: 'working', reason: 'Reprend le travail' });
     }
@@ -1529,7 +1538,7 @@ export class Bureau {
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.settleAsk(requestId, 'no', true), ASK_WAIT_MS);
       timer.unref();
-      this.hookAsks.set(requestId, { cur, who, asks, resolve, timer });
+      this.hookAsks.set(requestId, { cur, who, asks, resolve, timer, at: Date.now(), detail: cmd });
     });
   }
 
@@ -1634,27 +1643,36 @@ export class Bureau {
     if (policy === 'retry' && who !== 'chef' && !cur.relaunched.has(who)) this.relaunch(who, true);
   }
 
-  /** Toutes les 30 s : un agent sans aucun événement depuis le délai réglé est noté « bloqué ». */
+  /**
+   * Toutes les 30 s : un agent qui n'avance plus est noté « bloqué », avec la raison (permission attendue, commande
+   * longue, processus arrêté, pause mémoire, services injoignables, ou aucune action depuis le délai réglé).
+   */
   private watchdog() {
     const cur = this.current;
     const l = cur?.live;
     if (!cur || !l || cur.mission.status !== 'working') return;
-    const delay = this.settings.follow.blockedMin;
     const now = Date.now();
-    const asking = (id: string) => [...this.hookAsks.values()].some((h) => h.cur === cur && h.who === id);
-    const waiting = (id: string) => l.norm.pendingRequests().length > 0 && (id === 'chef' || cur.states.get(id) === 'waiting') || cur.states.get(id) === 'queued' || asking(id);
+    const running = l.proc.running;
     const ids = ['chef', ...l.norm.present];
     for (const id of ids) {
+      if (cur.states.get(id) === 'queued' || cur.states.get(id) === 'pause') continue;
+      // une question de Max attend ta réponse : ce n'est pas un blocage
+      if (id === 'chef' && l.norm.pendingRequests().length > 0) continue;
+      const ask = [...this.hookAsks.values()].filter((h) => h.cur === cur && h.who === id).map((h) => ({ detail: h.detail ?? h.asks.map((a) => a.label).join(', '), at: h.at ?? now }))[0] ?? null;
+      const act = [...cur.openActs.values()].filter((a) => a.who === id && a.tool !== 'Agent' && a.tool !== 'Task').sort((a, b) => a.at - b.at)[0] ?? null;
       // Max attend son équipe : ce n'est pas un blocage tant qu'un agent travaille, et son délai ne compte
       // qu'à partir de la dernière activité de toute la demande (un rapport rendu compris)
-      if (id === 'chef' && l.norm.present.size > 0) continue;
+      if (id === 'chef' && l.norm.present.size > 0 && running && !ask) continue;
       const last = id === 'chef' ? chefLastActivity(l.norm.lastSeen, cur.busySince) : Math.max(l.norm.lastSeen.get(id) ?? 0, cur.busySince ?? 0);
-      const min = blockedFor(now, last, delay, waiting(id));
-      if (!min || cur.states.get(id) === 'blocked') continue;
+      const why = blockReason({ now, delayMin: this.settings.follow.blockedMin, ask, act, running, memory: !!this.memPause, services: this.servicesDown(cur), lastSeen: last });
+      const prev = cur.blocks.get(id);
+      if (!why) continue;
+      if (prev && prev.cause === why.cause && prev.detail === why.detail) continue;
+      cur.blocks.set(id, why);
       cur.states.set(id, 'blocked');
-      const name = id === 'chef' ? 'Max' : (cur.log.find((x) => x.ev.k === 'hire' && x.ev.id === id)?.ev as { name?: string } | undefined)?.name ?? 'Un agent';
-      this.record(cur, { k: 'state', who: id, state: 'blocked', reason: `Bloqué · ${min} min sans aucune action` });
-      this.notify('blocked', `${name} est bloqué depuis ${min} min (« ${cur.mission.title} »).`);
+      const name = id === 'chef' ? 'Max' : this.hireOf(cur, id)?.name ?? 'Un agent';
+      this.record(cur, { k: 'state', who: id, state: 'blocked', reason: why.text, cause: why.cause, since: why.since, ...(why.detail ? { detail: why.detail } : {}) });
+      this.notify('blocked', `${name} est bloqué : ${why.text} (« ${cur.mission.title} »).`);
     }
   }
 
@@ -1748,7 +1766,7 @@ export class Bureau {
     if (!cur) return p ? `☕ Pause café : reprise ${whenFr(p.resumeAt)}.` : 'Personne au bureau : aucune demande en cours.';
     const hires = cur.log.filter((l) => l.ev.k === 'hire').map((l) => l.ev as Extract<OfficeEvent, { k: 'hire' }>);
     const present = cur.live?.norm.present ?? new Set<string>();
-    const lines = hires.filter((h) => present.has(h.id)).map((h) => `• ${h.name} (${ROLES[normRole(h.role)].label}) : ${cur.states.get(h.id) === 'blocked' ? 'bloqué' : cur.states.get(h.id) === 'queued' ? 'attend une place' : 'travaille'} · ${h.task}`);
+    const lines = hires.filter((h) => present.has(h.id)).map((h) => `• ${h.name} (${ROLES[normRole(h.role)].label}) : ${cur.states.get(h.id) === 'blocked' ? `bloqué (${cur.blocks.get(h.id)?.text ?? 'sans raison connue'})` : cur.states.get(h.id) === 'queued' ? 'attend une place' : 'travaille'} · ${h.task}`);
     const q = this.quota;
     return `<b>${cur.mission.title}</b> · ${cur.mission.status === 'working' ? 'en cours' : cur.mission.status === 'done' ? 'terminée' : 'arrêtée'}${p ? ' · ☕ pause café' : ''}\n${lines.join('\n') || 'Max travaille seul.'}${q ? `\nÉnergie : 5 h ${Math.round(q.fiveHour * 100)} %${q.sevenDay !== undefined ? `, semaine ${Math.round(q.sevenDay * 100)} %` : ''}` : ''}`;
   }

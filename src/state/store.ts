@@ -5,7 +5,7 @@ import { countStats, emptyStats, normRole } from '../../shared/activity.ts';
 import { defaultSettings } from '../../shared/settings.ts';
 import { setPlaces } from '../engine/layout.ts';
 import { world } from '../engine/instance.ts';
-import type {
+import type { BlockCause,
   ActKind, ClaudeInfo, ClientMsg, FileInfo, MissionInfo, MissionStats, OfficeEvent, PlanItem, Quota, Role, ServerMsg, Settings, TeamEntry, TelegramStatus, VersionInfo, PauseInfo, RefreshInfo, ResumeWarn, ProjectInfo, AgentState, HistEntry, HistLine, CarnetInfo,
 } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
@@ -41,6 +41,10 @@ export interface TrackView {
   state: AgentState | null;
   reason: string;
   stateAt: number;
+  /** pour « bloqué » : pourquoi, depuis quand, et la commande en cause */
+  cause?: BlockCause;
+  since?: number;
+  detail?: string;
   /** les changements d'état, dans l'ordre (la frise de sa fiche) */
   timeline: { state: AgentState; at: number }[];
   /** le dernier événement venu de lui */
@@ -124,7 +128,7 @@ interface S {
   /** le suivi de chacun (clé : « chef » ou l'identifiant de l'agent) */
   track: Record<string, TrackView>;
   /** les journaux reçus du serveur (clé : demande|agent) */
-  agentLogs: Record<string, { entry: HistEntry | null; lines: HistLine[] }>;
+  agentLogs: Record<string, { entry: HistEntry | null; lines: HistLine[]; total?: number; error?: string }>;
   /** la page de l'historique de l'équipe (👥) */
   historyPage: { q: string; page: number; total: number; entries: HistEntry[] } | null;
   final: { ok: boolean; text: string; ms: number; stopped?: boolean; at: number } | null;
@@ -295,7 +299,7 @@ export const useOffice = create<S>((set, get) => ({
         set({ teamHistory: m.entries });
         break;
       case 'agent_log':
-        set({ agentLogs: { ...s.agentLogs, [`${m.missionId}|${m.who}`]: { entry: m.entry, lines: m.lines } } });
+        set({ agentLogs: { ...s.agentLogs, [`${m.missionId}|${m.who}`]: { entry: m.entry, lines: m.lines, ...(m.total !== undefined ? { total: m.total } : {}), ...(m.error ? { error: m.error } : {}) } } });
         break;
       case 'projects':
         set({ projects: m.list });
@@ -359,7 +363,10 @@ export const useOffice = create<S>((set, get) => ({
           if (state === 'crashed') t.crashedAt = at;
         };
         if (ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model' && ev.k !== 'usage') t.lastAt = at;
-        if (ev.k === 'state') setState(ev.state, ev.reason ?? '');
+        if (ev.k === 'state') {
+          setState(ev.state, ev.reason ?? '');
+          if (ev.cause) { t.cause = ev.cause; t.since = ev.since ?? at; t.detail = ev.detail ?? ''; } else { delete t.cause; delete t.since; delete t.detail; }
+        }
         else if (ev.k === 'usage') {
           const ctx = ev.input + ev.cacheWrite + ev.cacheRead;
           t.tokens = (t.tokens ?? 0) + ctx + ev.output; t.context = ctx; t.maxContext = Math.max(t.maxContext ?? 0, ctx);

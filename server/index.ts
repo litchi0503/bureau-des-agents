@@ -237,8 +237,14 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
       break;
     case 'agent_log': {
       const missionId = str(m.missionId, 40), who = str(m.who, 100);
-      const { entry, lines } = await bureau.history.agentLog(missionId, who);
-      send({ t: 'agent_log', missionId, who, entry, lines });
+      const limit = Math.max(50, Math.min(20000, Number(m.limit) || 200));
+      // toujours une réponse (même en erreur) : la fiche n'attend jamais « Chargement… » pour rien
+      try {
+        const { entry, lines, total } = await bureau.history.agentLog(missionId, who, limit);
+        send({ t: 'agent_log', missionId, who, entry, lines, total });
+      } catch (e) {
+        send({ t: 'agent_log', missionId, who, entry: null, lines: [], error: e instanceof Error ? e.message : String(e) });
+      }
       break;
     }
     case 'history_search': {

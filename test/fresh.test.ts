@@ -224,3 +224,31 @@ test('Corrections 5 : un vrai plantage hors pause reste « Planté », alerté',
   assert.equal(leave.end, undefined);
   await until(() => alerts.some((a) => a.startsWith('crash')));
 });
+
+test('Corrections 6 A1 : « Commande en cours depuis X min : npm test », et le journal se charge par 200', async () => {
+  const { b, msgs } = await office('bloque-commande');
+  await b.start('Fais le lot AGENT');
+  const evs = () => msgs.filter((m): m is Extract<ServerMsg, { t: 'ev' }> => m.t === 'ev').map((m) => m.ev);
+  await until(() => evs().some((e) => e.k === 'act' && e.tool === 'Bash'));
+  const cur = b.current as unknown as { openActs: Map<string, { at: number }> };
+  for (const a of cur.openActs.values()) a.at -= 15 * 60_000;
+  (b as unknown as { watchdog: () => void }).watchdog();
+  const st = evs().find((e) => e.k === 'state' && e.state === 'blocked') as Extract<OfficeEvent, { k: 'state' }>;
+  assert.equal(st.cause, 'command');
+  assert.match(st.reason ?? '', /^Commande en cours depuis 15 min : npm test$/);
+  // une seule alerte par raison
+  (b as unknown as { watchdog: () => void }).watchdog();
+  assert.equal(evs().filter((e) => e.k === 'state' && e.state === 'blocked').length, 1);
+  // le journal : les 200 derniers, et le total
+  const m = b.current!.mission;
+  const lines = Array.from({ length: 450 }, (_, i) => JSON.stringify({ at: i, type: 'action', detail: `ligne ${i}` })).join('\n');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  mkdirSync(path.join(b.dir, '.bureau', 'historique', m.id), { recursive: true });
+  writeFileSync(path.join(b.dir, '.bureau', 'historique', m.id, 'essai.jsonl'), lines + '\n');
+  const r = await b.history.agentLog(m.id, 'essai');
+  assert.equal(r.total, 450);
+  assert.equal(r.lines.length, 200);
+  assert.equal(r.lines[0].detail, 'ligne 449');
+  assert.equal((await b.history.agentLog(m.id, 'essai', 400)).lines.length, 400);
+  b.stop();
+});

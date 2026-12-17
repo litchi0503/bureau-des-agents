@@ -16,7 +16,8 @@ const STATE_TEXT: Record<string, string> = {
 
 /** Ce qu'un événement ajoute à l'historique de chaque agent concerné (fonction pure). */
 export function linesOf(ev: OfficeEvent, at: number, model: (who: string) => string | undefined): { who: string; line: HistLine }[] {
-  const L = (who: string, type: HistLine['type'], detail: string) => ({ who, line: { at, type, detail: cut(detail, 400), ...(model(who) ? { model: model(who) } : {}) } });
+  // une ligne longue est coupée à l'affichage, et gardée entière (jusqu'à 20 000 caractères) pour « voir en entier »
+  const L = (who: string, type: HistLine['type'], detail: string) => ({ who, line: { at, type, detail: cut(detail, 400), ...(detail.length > 400 ? { full: detail.slice(0, 20000) } : {}), ...(model(who) ? { model: model(who) } : {}) } });
   switch (ev.k) {
     case 'start': return [L('chef', 'mission', `Ta demande : ${ev.text}`)];
     case 'hire': return [L(ev.id, 'mission', `Reçoit sa mission de Max : ${ev.task}`), L('chef', 'action', `Appelle ${ev.name} (${ROLES[normRole(ev.role)].label}) : ${ev.task}`)];
@@ -131,11 +132,16 @@ export class History {
   }
 
   /** Le journal d'un agent (le plus récent d'abord). */
-  async agentLog(missionId: string, who: string): Promise<{ entry: HistEntry | null; lines: HistLine[] }> {
-    const raw = await readFile(path.join(this.root, safe(missionId), `${safe(who)}.jsonl`), 'utf8').catch(() => '');
+  /** Le journal d'un agent : ses « limit » derniers événements (les plus récents d'abord), et leur nombre total. */
+  async agentLog(missionId: string, who: string, limit = 200): Promise<{ entry: HistEntry | null; lines: HistLine[]; total: number }> {
+    const raw = await readFile(path.join(this.root, safe(missionId), `${safe(who)}.jsonl`), 'utf8').catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT') return '';
+      throw new Error('Le journal de cet agent ne se lit pas sur le disque.');
+    });
+    const all = raw.split('\n').filter((l) => l.trim());
     const lines: HistLine[] = [];
-    for (const l of raw.split('\n')) { if (l.trim()) { try { lines.push(JSON.parse(l)); } catch { /* */ } } }
-    return { entry: this.entries.get(`${missionId}|${who}`) ?? null, lines: lines.reverse().slice(0, 2000) };
+    for (const l of all.slice(-Math.max(1, Math.min(limit, 20000)))) { try { lines.push(JSON.parse(l)); } catch { /* ligne abîmée */ } }
+    return { entry: this.entries.get(`${missionId}|${who}`) ?? null, lines: lines.reverse(), total: all.length };
   }
 
   /** Une page de l'historique de l'équipe (toutes demandes confondues), avec une recherche. */

@@ -863,3 +863,13 @@ button.link { background: none; border: 0; color: inherit; cursor: pointer; padd
 /* corrections 5 */
 .who-link { text-decoration: underline; cursor: pointer; color: #b98b5e; }
 .hist-row2 em.st-paused { color: #b98b5e; }
+/* corrections 6 : A1 */
+.block-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; margin: 0 0 10px; border-radius: 8px; background: rgba(255, 159, 67, 0.12); border: 1px solid rgba(255, 159, 67, 0.5); }
+.block-banner > i { width: 10px; height: 10px; border-radius: 50%; background: #ff9f43; flex: none; }
+.block-banner > div { display: flex; flex-direction: column; flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.log-error { padding: 12px; border-radius: 8px; background: rgba(224, 65, 47, 0.12); border: 1px solid rgba(224, 65, 47, 0.45); }
+.log-error p { margin: 0 0 8px; }
+.journal .linkish { all: unset; cursor: pointer; text-decoration: underline dotted; }
+.journal .line-tools { display: inline-flex; gap: 6px; margin-left: 8px; }
+.journal li span { white-space: pre-wrap; overflow-wrap: anywhere; }
+.btn.more { margin-top: 8px; }
