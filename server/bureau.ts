@@ -338,7 +338,10 @@ export class Bureau {
     const at = Date.now();
     for (const { missionId, id } of stale) {
       const ev: OfficeEvent = { k: 'state', who: id, state: 'interrupted', reason: 'interrompu (bureau redémarré)' };
-      await appendFile(path.join(this.recDir, `${missionId}.jsonl`), JSON.stringify({ at, ev }) + '\n').catch(() => {});
+      // un agent interrompu quitte son poste (sinon, à la réouverture, il reste assis comme s'il travaillait)
+      const leave: OfficeEvent = { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, end: 'interrupted' };
+      const lines = [JSON.stringify({ at, ev }), ...(id === 'chef' ? [] : [JSON.stringify({ at, ev: leave })])].join('\n');
+      await appendFile(path.join(this.recDir, `${missionId}.jsonl`), lines + '\n').catch(() => {});
     }
   }
 
@@ -1721,7 +1724,9 @@ export class Bureau {
       const checks = proj.commands.filter((c) => c.confirmed && c.name !== 'Merge');
       if (!checks.length) return no('Merge refusé : aucune commande de vérification confirmée pour ce projet (fiche du projet, « Commandes détectées »).');
       for (const c of checks) {
+        this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: 'running' });
         const r = await new Promise<{ ok: boolean; out: string }>((resolve) => execFile('sh', ['-c', c.cmd], { cwd: proj.path, timeout: 15 * 60_000, maxBuffer: 16 * 1024 * 1024 }, (e, out, err) => resolve({ ok: !e, out: `${out}${err}`.slice(-600) })));
+        this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: r.ok ? 'ok' : 'fail', ...(r.ok ? {} : { reason: 'en échec' }) });
         this.record(cur, { k: 'note', who: 'chef', text: `Vérification avant merge : ${c.name} (${c.cmd}) ${r.ok ? 'verte' : 'en échec'}.`, level: r.ok ? 'info' : 'warn' });
         if (!r.ok) return no(`Merge refusé : ${c.name} (${c.cmd}) n’est pas vert.\n${r.out}`);
       }

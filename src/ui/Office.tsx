@@ -10,7 +10,7 @@ import { interact } from './interact.ts';
 import { H, W } from '../engine/layout.ts';
 import { sfx } from '../audio/sfx.ts';
 import { useOffice, type AskView } from '../state/store.ts';
-import { pastilleOf } from './pastille.ts';
+import { blockedShort, chefDoing, pastilleOf } from './pastille.ts';
 import { RefreshButton } from './Refresh.tsx';
 
 const ICON: Record<ActKind, string> = {
@@ -225,7 +225,8 @@ function Bubbles() {
   const chef = useOffice((s) => s.chef);
   const asks = useOffice((s) => s.asks);
   const busy = useOffice((s) => s.busySince !== null);
-  const order = useOffice((s) => s.order);
+  // la bulle de Max relit l'état du store (agents attendus, vérification, blocage) : on suit ce qui la change
+  useOffice((s) => s.order); useOffice((s) => s.check); useOffice((s) => s.track.chef);
   const filming = useOffice((s) => s.filming);
   const vertical = useOffice((s) => s.vertical || s.portrait);
   const pause = useOffice((s) => s.pause);
@@ -271,12 +272,14 @@ function Bubbles() {
       return { ...base, mode: filming ? 'full' : 'pause', text: `Pause café : reprise vers ${new Date(pause.resumeAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`, icon: '☕' };
     }
     if (isChef) {
-      const working = order.filter((k) => agents[k]?.status === 'working' || agents[k]?.status === 'reporting').length;
+      const st = useOffice.getState();
+      const t = st.track.chef;
+      if (t?.state === 'blocked') return { ...base, mode: 'full', text: `Bloqué : ${blockedShort(t, now)}`, icon: '⚠' };
+      const doing = chefDoing(st, now);
       if (chef.typing) return { ...base, mode: 'full', text: lastSentence(chef.typing, 70) };
       if (chef.say && now - chef.sayAt < 6000) return { ...base, mode: 'full', text: firstSentence(chef.say, 70) };
       if (chef.act && now - chef.act.at < 5000) return { ...base, mode: 'full', text: short(chef.act.label), icon: ICON[chef.act.kind] };
-      if (busy && working > 0) return { ...base, mode: 'full', text: `J’attends l’équipe : ${order.length - working} rapport${order.length - working > 1 ? 's' : ''} sur ${order.length}`, icon: '⏳' };
-      if (busy) return { ...base, mode: 'full', text: '…' };
+      if (busy) return { ...base, mode: 'full', text: doing, icon: doing.startsWith('J’attends') ? '⏳' : undefined };
       return { ...base, mode: filming ? 'none' : 'tag' };
     }
     if (!a || !actor) return { ...base, mode: 'none' };

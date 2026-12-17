@@ -252,3 +252,35 @@ test('Corrections 6 A1 : « Commande en cours depuis X min : npm test », et le 
   assert.equal((await b.history.agentLog(m.id, 'essai', 400)).lines.length, 400);
   b.stop();
 });
+
+test('Corrections 6 A2 : un agent interrompu par un redémarrage quitte son poste, et compte comme « Interrompu »', async () => {
+  const { b, msgs } = await office('interrompu');
+  await b.start('Fais le lot AGENT');
+  const evs = () => msgs.filter((m): m is Extract<ServerMsg, { t: 'ev' }> => m.t === 'ev').map((m) => m.ev);
+  await until(() => evs().some((e) => e.k === 'act' && e.tool === 'Bash'));
+  const id = (evs().find((e) => e.k === 'hire') as Extract<OfficeEvent, { k: 'hire' }>).id;
+  const m = b.current!.mission;
+  await new Promise((r) => setTimeout(r, 300));
+  // le bureau coupé net (sans arrêt propre) : l'historique croit l'agent encore au travail
+  b.shutdown();
+  const again = new Bureau(fake, () => {}, path.join(root, 'interrompu'));
+  await again.init();
+  opened.push(again);
+  const rec = readFileSync(path.join(again.dir, '.bureau', 'missions', `${m.id}.jsonl`), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).ev);
+  const leave = rec.find((e: OfficeEvent) => e.k === 'leave' && e.who === id) as Extract<OfficeEvent, { k: 'leave' }>;
+  assert.equal(leave?.end, 'interrupted');
+  assert.equal(again.history.search('', 0).entries.find((h) => h.id === id)?.status, 'interrupted');
+});
+
+test('Corrections 6 A2 : le compteur ne compte que les agents attendus, et Max dit ce qu’il fait', async () => {
+  const { expected, chefDoing } = await import('../src/ui/pastille.ts');
+  const a = (status: string) => ({ status });
+  const s = { order: ['x', 'y', 'z'], agents: { x: a('done'), y: a('failed'), z: a('working') }, check: null, chef: { act: null } } as never;
+  assert.deepEqual(expected(s), { expected: 2, working: 1 });
+  assert.equal(chefDoing(s, Date.now()), 'J’attends l’équipe : 1 rapport sur 2');
+  const now = Date.now();
+  const idle = { order: ['y'], agents: { y: a('failed') }, check: null, chef: { act: { kind: 'bash', label: 'Je lance « git commit »', detail: 'git commit -m x', at: now - 1000 } } } as never;
+  assert.equal(chefDoing(idle, now), 'Je commite');
+  assert.equal(chefDoing({ ...(idle as object), check: { name: 'Tests', state: 'running' }, chef: { act: null } } as never, now), 'Vérification avant merge : tests');
+  assert.equal(chefDoing({ ...(idle as object), chef: { act: null } } as never, now), 'Je réfléchis');
+});

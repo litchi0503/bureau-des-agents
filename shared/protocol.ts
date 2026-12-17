@@ -97,6 +97,8 @@ export type OfficeEvent =
    * (pause café) ou interrompu (bureau redémarré, demande arrêtée)
    */
   | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number; end?: 'paused' | 'interrupted' }
+  /** une vérification avant merge lancée par le bureau (tests, build…) : en cours, verte, ou rouge avec la raison */
+  | { k: 'check'; name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string }
   /** Max a confié à nouveau la tâche d'un agent arrêté (pause, plantage, interruption) à un autre agent */
   | { k: 'replaced'; who: string; by: string; byName: string }
   /** un échange avec le modèle : ses jetons (context = la taille du contexte relu à cet échange) */

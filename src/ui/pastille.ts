@@ -50,6 +50,32 @@ export function blockedLong(t: { cause?: string; since?: number; detail?: string
   }
 }
 
+/** Les agents que Max attend vraiment (ni partis en erreur, ni mis en pause, ni repris par un autre), et ceux qui travaillent. */
+export function expected(s: S): { expected: number; working: number } {
+  const ids = s.order.filter((k) => s.agents[k] && s.agents[k].status !== 'failed');
+  return { expected: ids.length, working: ids.filter((k) => s.agents[k].status === 'working' || s.agents[k].status === 'reporting').length };
+}
+
+/**
+ * Ce que fait Max, en quelques mots : « J’attends l’équipe » seulement si un agent tourne ; sinon la vérification
+ * avant merge en cours, « Je commite », « J’écris le rapport », son action du moment, ou « Je réfléchis ».
+ */
+export function chefDoing(s: S, now: number): string {
+  const { expected: n, working } = expected(s);
+  if (working > 0) return `J’attends l’équipe : ${n - working} rapport${n - working > 1 ? 's' : ''} sur ${n}`;
+  if (s.check?.state === 'running') return `Vérification avant merge : ${s.check.name.toLowerCase()}`;
+  const act = s.chef.act;
+  if (act && now - act.at < 90_000) {
+    const d = `${act.label} ${act.detail}`;
+    if (/\bgit\b[^|;&]*\bcommit\b/.test(d)) return 'Je commite';
+    if (/\bgit\b[^|;&]*\b(merge|push)\b/.test(d)) return 'Je fusionne';
+    if (/rapport\.md|etat\.md/.test(d) && act.kind === 'edit') return /etat/.test(d) ? 'Je note où on en est' : 'J’écris le rapport';
+    if (/\b(test|vitest|jest|playwright|lint|tsc|build)\b/.test(d) && act.kind === 'bash') return 'Je vérifie : tests';
+    if (now - act.at < 8000) return short(act.label, 40);
+  }
+  return 'Je réfléchis';
+}
+
 /** L'état à afficher pour Max (« chef ») ou un agent, et son texte court ; null = pas de pastille. */
 export function pastilleOf(who: string, s: S, now: number): { state: AgentState; text: string; color: string } | null {
   const t = s.track[who];
@@ -77,9 +103,8 @@ export function pastilleOf(who: string, s: S, now: number): { state: AgentState;
       if (/\?\s*$|À valider\s*:/m.test(last.trim())) return pick('waiting');
       return pick('done');
     }
-    if (s.chef.act && now - s.chef.act.at < 8000) return pick('working', short(s.chef.act.label));
-    const working = s.order.filter((k) => s.agents[k]?.status === 'working').length;
-    return pick('working', working ? 'Attend l’équipe' : s.plan.length ? 'Suit le plan' : 'Prépare le plan');
+    if (expected(s).working > 0) return pick('working', 'Attend l’équipe');
+    return pick('working', short(chefDoing(s, now)));
   }
   if (a?.act) return pick('working', short(a.act.label));
   return pick('working', 'S’installe');

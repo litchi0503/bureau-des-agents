@@ -134,6 +134,8 @@ interface S {
   final: { ok: boolean; text: string; ms: number; stopped?: boolean; at: number } | null;
   /** quand l'équipe s'est mise au travail (pour le chrono) ; null = au repos */
   busySince: number | null;
+  /** la vérification avant merge en cours ou la dernière (tests, build…), lancée par le bureau */
+  check: { name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string; at: number } | null;
   workMs: number;
   // l'interface
   showFinal: boolean;
@@ -221,6 +223,7 @@ export const useOffice = create<S>((set, get) => ({
   historyPage: null,
   final: null,
   busySince: null,
+  check: null,
   workMs: 0,
   showFinal: false,
   viewer: null,
@@ -396,6 +399,9 @@ export const useOffice = create<S>((set, get) => ({
         break;
       }
       case 'init':
+        break;
+      case 'check':
+        set({ check: { name: ev.name, cmd: ev.cmd, state: ev.state, at, ...(ev.reason ? { reason: ev.reason } : {}) } });
         break;
       case 'think':
         if (ev.who === 'chef') set({ chef: { ...s.chef, thinkingAt: at } });
