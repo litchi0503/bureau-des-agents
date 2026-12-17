@@ -80,7 +80,13 @@ entreprise. Max le lit avant chaque mission, et l'équipe travaille pour toi, pa
   [uv](https://docs.astral.sh/uv/) (sinon la case est grisée). Lecture seule : seuls ses outils de lecture sont permis, ses outils
   d'écriture, de shell et de mémoire sont refusés. Son dossier `.serena/` est ajouté à `.git/info/exclude` du projet (jamais commité).
 - **Recevoir Max sur Telegram** : ses questions, les plantages, les pauses café, la fin d'une demande ; tu réponds `1A 2B`, `OK`,
-  ou tu lances une demande avec `/demande`.
+  ou tu lances une demande avec `/demande`. Une photo envoyée au bot est jointe à la demande en cours.
+- **Relire toute la conversation** d'une demande (panneau « Conversation ») : tes messages et ceux de Max en entier, horodatés,
+  avec une recherche. Elle est gardée dans `conversation.jsonl`, dans le dossier de la demande.
+- **Joindre des images** (trombone, glisser-déposer, Ctrl+V, ou photo sur téléphone) : réduites à 1 568 px, sans leurs
+  métadonnées, rangées dans `pieces-jointes/`. Max les confie aux agents qui en ont besoin.
+- **Suivre depuis ton téléphone** : le bureau s'adapte dès 360 px de large (panneau en onglets, fenêtres en plein écran).
+  Ce que tu tapes reste en brouillon, même si tu fermes la page.
 - **Rejouer une mission** (`H`, puis « Rejouer ») : elle se remontre à l'identique, sans relancer l'équipe ni consommer ton abonnement.
 - **Mettre de la musique** au jukebox, écouter Max faire **la visite guidée** (`T`).
 - Et trouver les surprises : un chat, et un code secret bien connu des joueurs.

@@ -22,6 +22,8 @@ gardent l'extension `.ts`, et rien qui demande une vraie compilation (pas d'`enu
   serveur par un jeton), `policy.ts` (interdits git, Relecture, lecture seule), `guard.ts` (la règle du garde-fou), `watchdog.ts`
   (bloqué, planté), `history.ts` (l'historique des agents sur disque), `projects.ts` et `backlog.ts` (projets, carte, carnet),
   `telegram.ts`, `opener.ts` (ouvrir un dossier, WSL compris), `serena.ts` (uv présent ?, `.serena/` dans `.git/info/exclude`).
+- **`server/attachments.ts`** : les images jointes (format vérifié aux octets, limites, `pieces-jointes/` et `pieces-jointes.md`,
+  la liste pour Max). **`conversation.jsonl`** (dossier de la demande) : tous les messages, en entier (`Bureau.conversation()`).
 - **`shared/serena.ts`** : Serena (expérimental, par projet) : la commande épinglée passée par `--mcp-config` (avec
   `--strict-mcp-config`), les outils de lecture permis, tous les autres refusés (`--disallowedTools` et le hook).
 - **`shared/settings.ts`** : les réglages (équipe, préréglages, garde-fou, suivi), partagés par le serveur et le navigateur.
@@ -33,7 +35,9 @@ gardent l'extension `.ts`, et rien qui demande une vraie compilation (pas d'`enu
   `furniture.ts`, `robots.ts` : tout le pixel art est dessiné en code, sur une image de 352 × 256), la caméra et son réalisateur
   (`camera.ts`), les clics (`hits.ts`).
 - **`src/ui/`** : l'interface React. `Office.tsx` (le canevas, les bulles, la boucle d'animation), `Dialog.tsx` (Max et la boîte de
-  saisie), `Rooms.tsx` (les fenêtres qu'on ouvre en cliquant), `interact.ts` (ce que fait chaque clic).
+  saisie, le brouillon, les images jointes avec `attach.ts`), `Rooms.tsx` (les fenêtres qu'on ouvre en cliquant), `interact.ts` (ce
+  que fait chaque clic), `RequestPanel.tsx` (le panneau de la demande : équipe par pôle, direct, rendus rangés par `shared/rendus.ts` ;
+  onglets sur téléphone), `Conversation.tsx` (la conversation complète). Sous 760 px, l'application prend la classe `narrow`.
 - **`src/audio/`** : bruitages ZzFX, jukebox (`public/music/`), voix de Max (`public/voice/`).
 - **`public/demo/mission.json`** : une vraie mission enregistrée, rejouée quand le serveur n'est pas là (`scripts/make-demo.ts`).
 

@@ -308,7 +308,7 @@ function FilesBlock() {
           {g.finals.map((f) => <FileRow key={f.path} f={f} missionId={mission.id} disabled={replaying} />)}
         </div>
       )}
-      {g.groups.map((x) => <FileGroup key={x.kind} label={x.label} count={x.count} lots={x.lots} missionId={mission.id} disabled={replaying} startOpen={x.count <= 200} />)}
+      {g.groups.map((x) => <FileGroup key={x.kind} label={x.label} count={x.count} lots={x.lots} missionId={mission.id} disabled={replaying} startOpen />)}
       {q && !g.total && <p className="small muted">Aucun fichier ne correspond.</p>}
       {!replaying && <InternalGroup missionId={mission.id} />}
       {!replaying && <button className="btn small ghost" onClick={() => send({ t: 'open', missionId: mission.id })}>Ouvrir le dossier de la mission</button>}
