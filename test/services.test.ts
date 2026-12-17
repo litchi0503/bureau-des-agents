@@ -13,7 +13,7 @@ after(() => { for (const s of servers) s.close(); rmSync(root, { recursive: true
 
 function serve(onData: (sock: net.Socket, d: Buffer) => void, onConn?: (sock: net.Socket) => void): Promise<number> {
   return new Promise((resolve) => {
-    const s = net.createServer((sock) => { onConn?.(sock); sock.on('data', (d) => onData(sock, d)); sock.on('error', () => {}); });
+    const s = net.createServer((sock) => { onConn?.(sock); sock.on('data', (d) => onData(sock, Buffer.from(d))); sock.on('error', () => {}); });
     servers.push(s);
     s.listen(0, '127.0.0.1', () => resolve((s.address() as net.AddressInfo).port));
   });
