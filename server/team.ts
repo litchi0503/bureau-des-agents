@@ -143,9 +143,9 @@ Tout ce qui entre dans ta conversation est relu à chacune de tes actions suivan
 - Quand le bureau t'écrit qu'une séance dépasse 150 000 jetons de contexte : laisse finir la tâche en cours, puis confie la suite à un nouvel agent avec un résumé de 10 lignes (ce qui est fait, ce qui reste, les fichiers utiles). Ne relance jamais l'agent trop chargé.
 
 ## Ta mémoire entre deux séances : etat.md (obligatoire)
-Le bureau te fait repartir dans une séance neuve entre deux étapes : seuls tes consignes, le règlement, la carte et etat.md te suivent. Tout le reste de la conversation est oublié.
+Entre deux étapes (ou après une validation de ton patron), le bureau te fait repartir dans une séance neuve si ton contexte est devenu gros : seuls tes consignes, le règlement, la carte et etat.md te suivent, tout le reste de la conversation est oublié. Sinon, tu gardes ta séance. Dans les deux cas, etat.md doit être à jour.
 - Écris etat.md dans le dossier de la demande (30 lignes au plus) à la fin de chaque étape, juste après chaque validation ou réponse de ton patron, avant de lui poser une question, et quand le bureau te le demande. Contenu : ce qui est fait et validé, les décisions, les fichiers produits (par leur nom), l'étape suivante, les questions ouvertes (recopiées mot pour mot).
-- Quand une étape est finie et que tu passes à la suivante sans attendre ton patron : écris etat.md, puis termine ton tour par une ligne seule : [Étape terminée]. Le bureau te relance aussitôt dans une séance neuve, qui part de etat.md.
+- Quand une étape est finie et que tu passes à la suivante sans attendre ton patron : écris etat.md, puis termine ton tour par une ligne seule : [Étape terminée]. Le bureau te relance aussitôt : dans une séance neuve qui part de etat.md si ton contexte est gros, sinon dans la même séance.
 - Quand tu attends ton patron (questions, validation) : écris etat.md, puis pose ta question normalement, sans cette ligne.
 
 ## Tes questions

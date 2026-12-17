@@ -34,6 +34,9 @@ async function office(name: string) {
   return { b, msgs };
 }
 
+/** Toujours repartir à neuf en fin d'étape ou après une validation (pour tester le mécanisme, pas le seuil). */
+const forceFresh = (b: object) => { (b as { freshNeeded: () => boolean }).freshNeeded = () => true; };
+
 /** Les séances du faux claude : leurs messages, dans l'ordre (le premier message de chacune). */
 const sessionsText = () => sessions().flatMap((x) => x.texts).join('\n');
 function sessions(): { id: string; texts: string[] }[] {
@@ -44,6 +47,7 @@ const launches = () => (existsSync(argsFile) ? readFileSync(argsFile, 'utf8') : 
 
 test('Fin d’étape : Max écrit etat.md, le bureau ouvre une séance neuve qui contient etat.md et pas l’historique', async () => {
   const { b, msgs } = await office('etape');
+  forceFresh(b); // le mécanisme de la séance neuve, quel que soit le contexte (le seuil a son propre test)
   const before = launches().length;
   await b.start('Première étape ETAPE : fais le point SECRET-HISTOIRE');
   await until(() => b.current?.mission.status === 'done');
@@ -162,6 +166,7 @@ test('Demande arrêtée ou plantée : sa consommation est gardée, et refaite de
 
 test('Étape du carnet : quand Max passe à l’étape suivante, le bureau lui demande etat.md avant la séance neuve', async () => {
   const { b, msgs } = await office('etape-carnet');
+  forceFresh(b); // le mécanisme de la séance neuve, quel que soit le contexte (le seuil a son propre test)
   const dir = path.join(root, 'depot-etape');
   const { execFileSync } = await import('node:child_process');
   const { mkdirSync, writeFileSync } = await import('node:fs');
@@ -435,6 +440,7 @@ test('Corrections 6 B9 : le pôle Communication (communicant), ses outils, ses c
 
 test('Corrections 6 B11 : conversation.jsonl garde tout (toi, Max en entier, séances), et se reconstruit pour une ancienne demande', async () => {
   const { b, msgs } = await office('conv');
+  forceFresh(b); // le mécanisme de la séance neuve, quel que soit le contexte (le seuil a son propre test)
   await b.start('Première étape ETAPE : fais le point CONV-DEBUT');
   await until(() => b.current?.mission.status === 'done');
   const m = b.current!.mission;
@@ -505,4 +511,39 @@ test('Corrections 6 B14 : images jointes à la demande, liste pour Max, Max ne l
   assert.match(r2.stderr ?? '', /10 images jointes au plus par agent/);
   b.close();
   await new Promise((r) => setTimeout(r, 500));
+});
+
+test('Repartir à neuf : en fin d’étape ou après une validation, Max garde sa séance sous 40 000 jetons (etat.md écrit) ; au-delà du seuil réglé, séance neuve', async () => {
+  process.env.FAKE_CONTEXT = '30000';
+  try {
+    const { b, msgs } = await office('seuil-etape');
+    const before = launches().length;
+    await b.start('Première étape ETAPE : petit contexte SEUIL-UN');
+    await until(() => b.current?.mission.status === 'done');
+    const m = b.current!.mission;
+    const sid = m.sessionId;
+    assert.ok(existsSync(path.join(m.folder, 'etat.md')), 'etat.md est quand même écrit');
+    assert.equal(launches().length - before, 1, 'une seule séance');
+    const s1 = sessions().find((x) => x.id === sid)!;
+    assert.ok(s1.texts.some((t) => /etat\.md est à jour\. Passe à l’étape suivante du déroulé, dans cette séance/.test(t)), 'Max continue dans sa séance');
+    assert.ok(msgs.some((x) => x.t === 'ev' && x.ev.k === 'note' && /garde sa séance \(contexte de 30\s000 jetons/.test((x.ev as { text: string }).text)));
+    // après une validation : toujours la même séance
+    b.say('Valider SEUIL-DEUX');
+    await until(() => b.current?.mission.status === 'done' && sessions().find((x) => x.id === sid)!.texts.some((t) => t.includes('SEUIL-DEUX')));
+    assert.equal(b.current!.mission.sessionId, sid);
+    assert.ok(launches().slice(before).every((a, i) => i === 0 || a.includes('--resume')), 'aucune séance neuve');
+
+    // le seuil se règle : à 20 000 jetons, le même contexte (30 000) fait repartir à neuf
+    b.setSettings({ freshAt: 20_000 });
+    const before2 = launches().length;
+    await b.start('Deuxième étape ETAPE : seuil abaissé SEUIL-TROIS');
+    await until(() => b.current?.mission.status === 'done' && b.current.mission.id !== m.id);
+    const l2 = launches().slice(before2);
+    assert.equal(l2.length, 2, 'la séance de départ, puis une neuve');
+    assert.ok(!l2[1].includes('--resume'));
+    assert.match(sessions().find((x) => x.id === b.current!.mission.sessionId)!.texts[0], /\[Nouvelle séance\]/);
+    // une valeur hors des choix proposés est ignorée
+    b.setSettings({ freshAt: 12345 });
+    assert.equal(b.settings.freshAt, 20_000);
+  } finally { delete process.env.FAKE_CONTEXT; }
 });

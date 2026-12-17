@@ -6,7 +6,7 @@ import { POLES, ROLES } from '../../shared/activity.ts';
 import type { Pole, Quota } from '../../shared/protocol.ts';
 import {
   EFFORTS, MODELS, PRESET_TEAMS, PRESETS, presetOf, cloneTeam, type AlertSettings, type ModelId, type Settings,
-  COMPACT_STEPS, DEFAULT_COMPACT, ATTACH_PER_MESSAGE, ATTACH_PER_REQUEST, DEFAULT_ATTACH,
+  COMPACT_STEPS, DEFAULT_COMPACT, FRESH_STEPS, DEFAULT_FRESH, ATTACH_PER_MESSAGE, ATTACH_PER_REQUEST, DEFAULT_ATTACH,
 } from '../../shared/settings.ts';
 import { applySound } from '../audio/sound.ts';
 import { sfx } from '../audio/sfx.ts';
@@ -124,6 +124,13 @@ function TeamTab({ draft, setDraft }: TabProps) {
           {COMPACT_STEPS.map((n) => <option key={n} value={n}>{n.toLocaleString('fr-FR')} jetons{n === DEFAULT_COMPACT ? ' (conseillé)' : ''}</option>)}
         </select>
         <small className="muted">Au-delà, Claude Code résume la conversation de la séance. Plus c’est bas, moins chaque action coûte (tout le contexte est relu à chaque action).</small>
+      </div>
+      <div className="field">
+        <span>Max repart à neuf entre deux étapes au-delà de</span>
+        <select value={draft.freshAt ?? DEFAULT_FRESH} onChange={(e) => setDraft({ ...draft, freshAt: Number(e.target.value) })} aria-label="Max repart à neuf entre deux étapes au-delà de">
+          {FRESH_STEPS.map((n) => <option key={n} value={n}>{n.toLocaleString('fr-FR')} jetons{n === DEFAULT_FRESH ? ' (conseillé)' : ''}</option>)}
+        </select>
+        <small className="muted">En fin d’étape ou après ta validation, Max écrit toujours etat.md. Il ne repart dans une séance neuve que si son contexte dépasse ce seuil ; sinon il garde sa séance (moins cher). En cours d’étape, il repart à neuf au-delà de 80 000 jetons.</small>
       </div>
     </>
   );

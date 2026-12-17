@@ -16,7 +16,7 @@ import type { AgentState, ClaudeInfo, ConvLine, MemInfo, FileInfo, Logged, Missi
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
 import { checkImages, citedImages, countAttached, imagesNote, MAX_IMAGES_PER_AGENT, saveImages, type ImageIn } from './attachments.ts';
 import { agentsJson, ALWAYS_ALLOWED, COMM_SKILLS_DIR, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
-import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
+import { DEFAULT_FRESH, defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
 import { checkReviewBash, checkReviewWrite } from './policy.ts';
 import { guardDecision } from './guard.ts';
 import { History } from './history.ts';
@@ -757,7 +757,7 @@ export class Bureau {
    */
   async resumeCost(m: MissionInfo): Promise<number> {
     // Max repartira de etat.md, dans une séance neuve : la reprise ne coûte rien de plus
-    if (hasEtat(m)) return 0;
+    if (hasEtat(m) && ((m.contextTokens ?? 0) > (this.settings.freshAt ?? DEFAULT_FRESH) || !this.sessionResumable(m.sessionId))) return 0;
     const file = this.sessionFile(m.sessionId);
     const u = file ? await sessionUsage(file) : null;
     const tokens = Math.max(u?.tokens ?? 0, m.contextTokens ?? 0);
@@ -1066,7 +1066,8 @@ export class Bureau {
     }
     // Max repart de etat.md (une séance neuve, toujours petite) : rien à demander. Sinon, reprendre une longue séance
     // (ou une séance dont le cache a expiré) : on demande d'abord
-    const renewing = cur.mission.status !== 'working' && hasEtat(cur.mission);
+    // une séance neuve seulement si le contexte de Max dépasse le seuil réglé (ou si l'ancienne séance n'existe plus)
+    const renewing = cur.mission.status !== 'working' && hasEtat(cur.mission) && (this.freshNeeded(cur) || !this.sessionResumable(cur.mission.sessionId));
     if (!renewing && !opts.auto && !opts.force && !cur.resumeOk && cur.mission.status !== 'working' && cur.mission.sessionId) {
       const m = cur.mission;
       // la taille vient du dernier échange (notée à chaque tour, et relue dans la séance à la réouverture)
@@ -1134,6 +1135,16 @@ export class Bureau {
    * Max a changé l'étape de la demande dans le carnet : fin d'étape. Le bureau lui demande etat.md et un tour fini,
    * puis le relance dans une séance neuve (même règle que le seuil des 80 000 jetons, une fois par séance).
    */
+  /** La taille du contexte de Max au dernier échange (séance en cours, sinon celle notée sur la demande). */
+  private chefContext(cur: Current): number {
+    return (cur.live?.proc.alive ? cur.live.norm.contextTokens : 0) || cur.mission.contextTokens || 0;
+  }
+
+  /** En fin d'étape ou après une validation : une séance neuve seulement si le contexte de Max dépasse le seuil réglé. */
+  private freshNeeded(cur: Current): boolean {
+    return this.chefContext(cur) > (this.settings.freshAt ?? DEFAULT_FRESH);
+  }
+
   private async stepCheck(cur: Current) {
     const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
     if (!proj || !cur.brief) return;
@@ -1143,6 +1154,12 @@ export class Bureau {
     cur.step = step;
     const l = cur.live;
     if (!FRESH || !before || !step || step === before || cur.renewAsked || !l?.proc.alive || cur.mission.status !== 'working') return;
+    // contexte encore petit : Max écrit etat.md et garde sa séance (moins cher que de tout réécrire dans le cache)
+    if (!this.freshNeeded(cur)) {
+      this.record(cur, { k: 'note', who: 'chef', text: `Étape suivante (${before} → ${step}) : Max met etat.md à jour et garde sa séance (contexte de ${kTokens(this.chefContext(cur))} jetons).`, level: 'info' });
+      l.proc.send(`[Message du bureau] Tu passes de l’étape « ${before} » à « ${step} ». Mets etat.md à jour, puis continue dans cette séance.`);
+      return;
+    }
     cur.renewAsked = true;
     this.record(cur, { k: 'note', who: 'chef', text: `Étape suivante (${before} → ${step}) : Max écrit etat.md, puis repart dans une séance neuve.`, level: 'info' });
     l.proc.send(`[Message du bureau] Tu passes de l’étape « ${before} » à « ${step} ». Finis l’action en cours (attends les rapports des agents déjà lancés), écris etat.md, puis termine ton tour par la ligne seule [Étape terminée] : tu repartiras dans une séance neuve.`);
@@ -1343,8 +1360,12 @@ export class Bureau {
     if (l) l.fresh = false;
     // une étape est finie (« [Étape terminée] ») : le bureau relance Max dans une séance neuve, qui part de etat.md
     if (r.ok && !cur.stopAsked && cur.mission.status === 'working' && STEP_DONE.test((r.text.trim() || cur.lastChefText).trim())) {
-      if (FRESH) this.renew(cur, 'étape terminée');
-      else if (l) l.proc.send('Passe à l’étape suivante du déroulé.');
+      // etat.md est écrit ; la séance neuve seulement si le contexte de Max dépasse le seuil réglé
+      if (FRESH && (this.freshNeeded(cur) || cur.renewAsked || !l?.proc.alive)) this.renew(cur, 'étape terminée');
+      else if (l) {
+        this.record(cur, { k: 'note', who: 'chef', text: `Étape terminée : Max garde sa séance (contexte de ${kTokens(this.chefContext(cur))} jetons, etat.md à jour).`, level: 'info' });
+        l.proc.send('[Message du bureau] etat.md est à jour. Passe à l’étape suivante du déroulé, dans cette séance.');
+      }
       return;
     }
     if (!r.ok && !cur.stopAsked && cur.mission.status === 'working') {

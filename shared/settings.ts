@@ -129,10 +129,15 @@ export interface Settings {
   lightSonnet: boolean;
   /** le résumé automatique du contexte se déclenche vers ce nombre de jetons (option --autocompact de Claude Code) */
   compactAt: number;
+  /** en fin d'étape ou après une validation, Max repart dans une séance neuve seulement au-delà de ce contexte (jetons) */
+  freshAt: number;
   /** les images jointes : combien par message, combien par demande */
   attachments: { perMessage: number; perRequest: number };
 }
 
+/** Les seuils proposés pour « Repartir à neuf entre deux étapes au-delà de » (en jetons). */
+export const FRESH_STEPS = [20_000, 40_000, 60_000, 80_000];
+export const DEFAULT_FRESH = 40_000;
 export const ATTACH_PER_MESSAGE = [1, 3, 5, 10];
 export const ATTACH_PER_REQUEST = [10, 20, 30, 50, 100];
 export const DEFAULT_ATTACH = { perMessage: 5, perRequest: 30 };
@@ -150,7 +155,7 @@ export const DEFAULT_FOLLOW: FollowSettings = {
 export const cloneTeam = (t: Record<Pole, PoleSettings>) => JSON.parse(JSON.stringify(t)) as Record<Pole, PoleSettings>;
 
 export function defaultSettings(): Settings {
-  return { team: cloneTeam(PRESET_TEAMS.equilibre), permission: 'auto', guard: { ...DEFAULT_GUARD }, follow: { ...DEFAULT_FOLLOW, alerts: { ...DEFAULT_FOLLOW.alerts } }, lightSonnet: true, compactAt: DEFAULT_COMPACT, attachments: { ...DEFAULT_ATTACH } };
+  return { team: cloneTeam(PRESET_TEAMS.equilibre), permission: 'auto', guard: { ...DEFAULT_GUARD }, follow: { ...DEFAULT_FOLLOW, alerts: { ...DEFAULT_FOLLOW.alerts } }, lightSonnet: true, compactAt: DEFAULT_COMPACT, freshAt: DEFAULT_FRESH, attachments: { ...DEFAULT_ATTACH } };
 }
 
 const POLE_KEYS: Pole[] = ['chef', 'recherche', 'design', 'code', 'relecture', 'redaction', 'communication'];
@@ -189,6 +194,7 @@ export function mergeSettings(cur: Settings, p: unknown): Settings {
     permission: o.permission === 'ask' || o.permission === 'auto' ? o.permission : cur.permission,
     lightSonnet: bool(o.lightSonnet, cur.lightSonnet ?? true),
     compactAt: num(o.compactAt, COMPACT_STEPS, cur.compactAt ?? DEFAULT_COMPACT),
+    freshAt: num(o.freshAt, FRESH_STEPS, cur.freshAt ?? DEFAULT_FRESH),
     attachments: {
       perMessage: num(o.attachments?.perMessage, ATTACH_PER_MESSAGE, cur.attachments?.perMessage ?? DEFAULT_ATTACH.perMessage),
       perRequest: num(o.attachments?.perRequest, ATTACH_PER_REQUEST, cur.attachments?.perRequest ?? DEFAULT_ATTACH.perRequest),
