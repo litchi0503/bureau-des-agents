@@ -58,12 +58,14 @@ export function pastilleOf(who: string, s: S, now: number): { state: AgentState;
   const pick = (state: AgentState, text?: string) => ({ state, text: text ?? PASTILLE[state].label, color: PASTILLE[state].color });
   if (who === 'chef') {
     if (s.pause) return pick('pause');
+    if (s.memory?.paused) return pick('pause', 'Pause mémoire');
     if (!s.mission) return null;
   } else if (!s.agents[who]) return null;
   if (Object.values(s.asks).some((a) => a.who === who)) return pick('waiting');
   const a = who === 'chef' ? null : s.agents[who];
   if (a?.status === 'done' || a?.status === 'reporting') return pick('done');
   if (a?.status === 'failed' && a.end === 'paused') return pick('pause');
+  if (a?.status === 'failed' && a.end === 'memory') return pick('pause', 'Pause mémoire');
   if (a?.status === 'failed' && a.end === 'interrupted') return pick('interrupted');
   if (a?.status === 'failed' || t?.state === 'crashed') return pick('crashed');
   if (t?.state === 'interrupted') return pick('interrupted');

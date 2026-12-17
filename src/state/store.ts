@@ -5,7 +5,7 @@ import { countStats, emptyStats, normRole } from '../../shared/activity.ts';
 import { defaultSettings } from '../../shared/settings.ts';
 import { setPlaces } from '../engine/layout.ts';
 import { world } from '../engine/instance.ts';
-import type { BlockCause,
+import type { BlockCause, MemInfo,
   ActKind, ClaudeInfo, ClientMsg, FileInfo, MissionInfo, MissionStats, OfficeEvent, PlanItem, Quota, Role, ServerMsg, Settings, TeamEntry, TelegramStatus, VersionInfo, PauseInfo, RefreshInfo, ResumeWarn, ProjectInfo, AgentState, HistEntry, HistLine, CarnetInfo,
 } from '../../shared/protocol.ts';
 import { sfx } from '../audio/sfx.ts';
@@ -31,7 +31,7 @@ export interface AgentView {
   tokens: number;
   tools: number;
   /** parti sans finir : mis en pause par le garde-fou, ou interrompu (pas planté) */
-  end?: 'paused' | 'interrupted';
+  end?: 'paused' | 'interrupted' | 'memory';
   /** sa tâche a été confiée à un autre agent */
   replacedBy?: { id: string; name: string };
 }
@@ -136,6 +136,8 @@ interface S {
   busySince: number | null;
   /** la vérification avant merge en cours ou la dernière (tests, build…), lancée par le bureau */
   check: { name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string; at: number } | null;
+  /** la mémoire de l'ordinateur (jauge à côté de l'énergie) */
+  memory: MemInfo | null;
   workMs: number;
   // l'interface
   showFinal: boolean;
@@ -224,6 +226,7 @@ export const useOffice = create<S>((set, get) => ({
   final: null,
   busySince: null,
   check: null,
+  memory: null,
   workMs: 0,
   showFinal: false,
   viewer: null,
@@ -266,7 +269,7 @@ export const useOffice = create<S>((set, get) => ({
     const s = get();
     switch (m.t) {
       case 'hello': {
-        set({ claude: m.claude, dir: m.dir, settings: m.settings, quota: m.quota, missions: m.missions, pause: m.pause ?? null, projects: m.projects ?? [], ...(m.refresh ? { refresh: m.refresh } : {}) });
+        set({ claude: m.claude, dir: m.dir, settings: m.settings, quota: m.quota, missions: m.missions, pause: m.pause ?? null, projects: m.projects ?? [], ...(m.refresh ? { refresh: m.refresh } : {}), ...(m.memory ? { memory: m.memory } : {}) });
         world.setPause(!!m.pause);
         placesFrom(m.settings);
         if (s.replaying) break;
@@ -300,6 +303,9 @@ export const useOffice = create<S>((set, get) => ({
         break;
       case 'team_history':
         set({ teamHistory: m.entries });
+        break;
+      case 'memory':
+        set({ memory: m.memory });
         break;
       case 'agent_log':
         set({ agentLogs: { ...s.agentLogs, [`${m.missionId}|${m.who}`]: { entry: m.entry, lines: m.lines, ...(m.total !== undefined ? { total: m.total } : {}), ...(m.error ? { error: m.error } : {}) } } });
@@ -376,7 +382,7 @@ export const useOffice = create<S>((set, get) => ({
         } else if (ev.k === 'model') { t.model = ev.model; t.effort = ev.effort; if (ev.from) t.switched = { from: ev.from, to: ev.model, at }; }
         else if (ev.k === 'hire' || ev.k === 'start') setState('working');
         else if (ev.k === 'ask') setState('waiting', ev.label);
-        else if (ev.k === 'leave') setState(ev.ok ? 'done' : ev.end === 'paused' ? 'pause' : ev.end === 'interrupted' ? 'interrupted' : 'crashed', ev.ok ? '' : ev.end === 'paused' ? 'Mis en pause par le garde-fou' : ev.end === 'interrupted' ? 'Interrompu' : t.reason || 'N’a pas pu finir');
+        else if (ev.k === 'leave') setState(ev.ok ? 'done' : ev.end === 'paused' || ev.end === 'memory' ? 'pause' : ev.end === 'interrupted' ? 'interrupted' : 'crashed', ev.ok ? '' : ev.end === 'memory' ? 'Pause mémoire' : ev.end === 'paused' ? 'Mis en pause par le garde-fou' : ev.end === 'interrupted' ? 'Interrompu' : t.reason || 'N’a pas pu finir');
         else if (ev.k === 'end') setState(ev.ok || ev.stopped ? 'done' : 'crashed', ev.ok ? '' : ev.stopped ? 'Demande arrêtée' : 'La demande s’est mal terminée');
         else if ((t.state === 'blocked' || t.state === 'waiting') && (ev.k === 'act' || ev.k === 'say' || ev.k === 'typing' || ev.k === 'report')) setState('working');
         set({ track: { ...get().track, [who]: t } });

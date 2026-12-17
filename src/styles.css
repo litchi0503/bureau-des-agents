@@ -873,3 +873,7 @@ button.link { background: none; border: 0; color: inherit; cursor: pointer; padd
 .journal .line-tools { display: inline-flex; gap: 6px; margin-left: 8px; }
 .journal li span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .btn.more { margin-top: 8px; }
+/* corrections 6 : A4 */
+.energy.mem.warn .energy-bar i { background: #ffd166; }
+.energy.mem.paused .energy-bar i { background: #ff7a7a; }
+.energy.mem.paused { color: #ffb3b3; }

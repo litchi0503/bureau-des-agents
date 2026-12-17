@@ -12,7 +12,7 @@ import { appendFile, copyFile, mkdir, readdir, readFile, rename, stat, unlink, w
 import os from 'node:os';
 import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
-import type { AgentState, ClaudeInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
+import type { AgentState, ClaudeInfo, MemInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
 import { agentsJson, ALWAYS_ALLOWED, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
 import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
@@ -27,6 +27,7 @@ import type { ProjectBrief } from './team.ts';
 import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
 import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
+import { memStep, memUsed, topProcs } from './memory.ts';
 import { killable, LONG_LABEL, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
 import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
@@ -288,6 +289,9 @@ export class Bureau {
   procDir = process.env.BUREAU_PROC_DIR ?? '/proc';
   /** la pause mémoire en cours (au-dessus du seuil réglé), ou null */
   memPause: { since: number; pct: number } | null = null;
+  /** la dernière mesure de la mémoire (%) ; BUREAU_MEM_FILE : un faux /proc/meminfo pour les tests */
+  memPct: number | null = null;
+  memFile = process.env.BUREAU_MEM_FILE ?? '/proc/meminfo';
   /** les services injoignables du projet de la demande (« Redis injoignable sur 127.0.0.1:6379 »…), ou null */
   private servicesDown(cur: Current): string | null { return cur.servicesDown ?? null; }
   /** les modèles dont le quota est plein, jusqu'à quand (ms) */
@@ -336,6 +340,8 @@ export class Bureau {
     await this.restore();
     this.startProbing();
     setInterval(() => this.watchdog(), 30_000).unref();
+    this.memTick();
+    setInterval(() => this.memTick(), 15_000).unref();
   }
 
   /**
@@ -400,9 +406,55 @@ export class Bureau {
     return {
       t: 'hello', claude: this.claudeInfo(), dir: this.dir, settings: this.settings, quota: this.quota,
       missions: this.missions(), current: c ? { mission: c.mission, log: c.log } : null, pause: this.pauseInfo(), projects: this.projects,
-      refresh: this.refreshInfo(),
+      refresh: this.refreshInfo(), memory: this.memInfo(),
     };
   }
+
+  memInfo(): MemInfo {
+    return { pct: this.memPct, cap: this.settings.guard.memory ?? 85, paused: !!this.memPause, ...(this.memPause ? { since: this.memPause.since } : {}) };
+  }
+
+  /**
+   * Toutes les 15 s : la mémoire de l'ordinateur. Au-dessus du seuil : « Pause mémoire » (le hook fait patienter les
+   * commandes et les nouveaux agents ; rien n'est coupé), alerte avec les 5 processus les plus gourmands ; reprise sous 70 %.
+   */
+  memTick() {
+    const pct = memUsed(this.memFile);
+    const before = this.memPct;
+    this.memPct = pct;
+    const step = memStep(pct, !!this.memPause, this.settings.guard.memory ?? 85);
+    const cur = this.current;
+    if (step === 'pause') {
+      this.memPause = { since: Date.now(), pct: pct! };
+      const top = topProcs(5, this.procDir).map((p) => `${p.name} (${p.mb.toLocaleString('fr-FR')} Mo)`).join(', ');
+      const msg = `Pause mémoire : l’ordinateur utilise ${Math.round(pct!)} % de sa mémoire (seuil ${this.settings.guard.memory ?? 85} %). L’équipe attend que ça redescende sous 70 % : aucune commande ni nouvel agent d’ici là.${top ? ` Les plus gourmands : ${top}.` : ''}`;
+      this.notify('pause', `🧠 ${msg}`);
+      if (cur && cur.mission.status === 'working') {
+        this.record(cur, { k: 'note', who: 'chef', text: msg, level: 'warn' });
+        this.record(cur, { k: 'state', who: 'chef', state: 'pause', reason: 'Pause mémoire' });
+      }
+    } else if (step === 'resume') {
+      this.memPause = null;
+      this.notify('pause', `Fin de la pause mémoire (${Math.round(pct!)} %) : l’équipe reprend.`);
+      if (cur && cur.mission.status === 'working') {
+        this.record(cur, { k: 'note', who: 'chef', text: `Fin de la pause mémoire (${Math.round(pct!)} %) : l’équipe reprend.`, level: 'info' });
+        this.record(cur, { k: 'state', who: 'chef', state: 'working', reason: 'Fin de la pause mémoire' });
+      }
+    }
+    if (step || before === null || pct === null || Math.abs((before ?? 0) - pct) >= 1) this.broadcast({ t: 'memory', memory: this.memInfo() });
+  }
+
+  /** Pendant une pause mémoire, une commande ou un nouvel agent attend (au plus 25 min) que la mémoire redescende. */
+  private async memWait(cur: Current, who: string, what: string) {
+    if (!this.memPause) return;
+    const name = who === 'chef' ? 'Max' : this.hireOf(cur, who)?.name ?? 'Un agent';
+    this.record(cur, { k: 'note', who, text: `${name} patiente (pause mémoire) avant ${what}.`, level: 'info' });
+    const t0 = Date.now();
+    while (this.memPause && Date.now() - t0 < 25 * 60_000 && this.current === cur && cur.mission.status === 'working') {
+      await new Promise((r) => setTimeout(r, this.memWaitStepMs));
+    }
+  }
+  memWaitStepMs = 5000;
 
   /** La part de la semaine utilisée (0-1) : 0 si elle s'est déjà rechargée, undefined si inconnue. */
   private weekUsed(): number | undefined {
@@ -1069,7 +1121,7 @@ export class Bureau {
     }
     if (ev.k === 'say' && ev.who === 'chef') cur.lastChefText = ev.text;
     // un agent qui s'arrête pendant une pause café (ou juste après) : mis en pause, pas planté
-    if (ev.k === 'leave' && !ev.ok && !ev.end && this.pausing(cur)) ev = { ...ev, end: 'paused' };
+    if (ev.k === 'leave' && !ev.ok && !ev.end && this.pausing(cur)) ev = { ...ev, end: this.memPause ? 'memory' : 'paused' };
     countStats(m.stats, ev);
     if (ev.k === 'act') cur.openActs.set(ev.id, { who: ev.who, tool: ev.tool, detail: ev.detail, at: Date.now() });
     if (ev.k === 'act_done') {
@@ -1095,7 +1147,7 @@ export class Bureau {
     if (ev.k === 'leave') {
       this.releaseSlot(cur, ev.who);
       // pendant une pause café (ou juste après un refus pour plafond) : « Pause café », jamais « Planté »
-      if (!ev.ok && ev.end === 'paused') { cur.states.set(ev.who, 'pause'); return; }
+      if (!ev.ok && (ev.end === 'paused' || ev.end === 'memory')) { cur.states.set(ev.who, 'pause'); return; }
       if (!ev.ok && ev.end === 'interrupted') { cur.states.set(ev.who, 'interrupted'); return; }
       cur.states.set(ev.who, ev.ok ? 'done' : 'crashed');
       if (!ev.ok) {
@@ -1166,7 +1218,7 @@ export class Bureau {
 
   /** Une pause café est en cours pour cette demande, ou vient de commencer : un arrêt n'est pas un plantage. */
   private pausing(cur: Current): boolean {
-    return this.state.pause?.missionId === cur.mission.id || (!!cur.pausedAt && Date.now() - cur.pausedAt < PAUSE_GRACE_MS);
+    return !!this.memPause || this.state.pause?.missionId === cur.mission.id || (!!cur.pausedAt && Date.now() - cur.pausedAt < PAUSE_GRACE_MS);
   }
 
   private hireOf(cur: Current, id: string) {
@@ -1194,7 +1246,7 @@ export class Bureau {
     const old = cur.live;
     if (old) {
       old.stopping = true;
-      for (const id of old.norm.present) { this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, end: this.pausing(cur) ? 'paused' : 'interrupted' }); this.releaseSlot(cur, id); }
+      for (const id of old.norm.present) { this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, end: this.pausing(cur) ? (this.memPause ? 'memory' : 'paused') : 'interrupted' }); this.releaseSlot(cur, id); }
       old.norm.present.clear();
       cur.live = null;
       old.proc.kill();
@@ -1215,7 +1267,7 @@ export class Bureau {
     // ceux qui travaillaient encore (mission arrêtée, erreur) quittent leur poste
     const present = cur.live?.norm.present;
     if (present?.size) {
-      for (const id of present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: 'paused' as const } : stopped ? { end: 'interrupted' as const } : {}) });
+      for (const id of present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: this.memPause ? 'memory' as const : 'paused' as const } : stopped ? { end: 'interrupted' as const } : {}) });
       present.clear();
     }
     for (const id of [...cur.slots.values()].flatMap((x) => [...x])) this.releaseSlot(cur, id);
@@ -1307,7 +1359,7 @@ export class Bureau {
       const message = reason ?? 'Claude Code s’est arrêté.';
       if (!cur.stopAsked) this.record(cur, { k: 'error', message });
       // les membres de l'équipe encore présents s'en vont
-      for (const id of l.norm.present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: 'paused' as const } : cur.stopAsked ? { end: 'interrupted' as const } : {}) });
+      for (const id of l.norm.present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: this.memPause ? 'memory' as const : 'paused' as const } : cur.stopAsked ? { end: 'interrupted' as const } : {}) });
       l.norm.present.clear();
       cur.live = l; // le temps de ranger les demandes ouvertes
       this.finish(cur, false, cur.lastChefText, 0, cur.stopAsked);
@@ -1491,6 +1543,7 @@ export class Bureau {
     const who = (agentType && cur.live.norm.agentOfTaskId(String(p.agent_id ?? ''))) || 'chef';
     // Serena : seulement ses outils de lecture (les écritures passent par Write et Edit, surveillés ici)
     if (isSerenaTool(tool)) return serenaToolAllowed(tool) ? pass : { exit: 2, stderr: 'Cet outil de Serena est interdit dans le bureau (lecture seule) : modifie les fichiers avec Write ou Edit, et lance les commandes avec Bash.' };
+    if ((tool === 'Agent' || tool === 'Task' || tool === 'Bash') && this.memPause) await this.memWait(cur, who, tool === 'Bash' ? 'sa commande' : 'd’appeler un agent');
     if (tool === 'Agent' || tool === 'Task') return this.hookAgent(cur, input, String(p.tool_use_id ?? ''));
     let why: string | null = null;
     // un rappel ajouté au contexte de l'agent, sans bloquer l'appel (une commande longue sans redirection)
@@ -1671,7 +1724,7 @@ export class Bureau {
   /** Un agent a planté : selon le réglage, on le fait relancer une fois, on prévient, ou on arrête la demande. */
   private onAgentCrash(cur: Current, who: string, reason: string) {
     // pendant une pause café : pas de « planté », pas de relance, pas d'alerte (seule l'alerte de pause part)
-    if (this.pausing(cur)) { cur.states.set(who, 'pause'); this.record(cur, { k: 'state', who, state: 'pause', reason: 'Mis en pause par le garde-fou' }); return; }
+    if (this.pausing(cur)) { cur.states.set(who, 'pause'); this.record(cur, { k: 'state', who, state: 'pause', reason: this.memPause ? 'Pause mémoire' : 'Mis en pause par le garde-fou' }); return; }
     const policy = this.settings.follow.onCrash;
     const name = cur.log.find((l) => l.ev.k === 'hire' && l.ev.id === who)?.ev as { name?: string; role?: string } | undefined;
     const label = name?.name ?? (who === 'chef' ? 'Max' : 'Un agent');

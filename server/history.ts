@@ -24,7 +24,7 @@ export function linesOf(ev: OfficeEvent, at: number, model: (who: string) => str
     case 'act': return [L(ev.who, 'action', ev.detail && ev.detail !== ev.label ? `${ev.label} · ${ev.detail}` : ev.label)];
     case 'act_done': return ev.ok ? [] : [L(ev.who, 'erreur', 'Une action a échoué')];
     case 'report': return [L(ev.who, 'rapport', `Rend son rapport : ${ev.text}`)];
-    case 'leave': return [L(ev.who, 'état', ev.ok ? 'Terminé : a rendu son travail' : ev.end === 'paused' ? 'Mis en pause par le garde-fou' : ev.end === 'interrupted' ? 'Interrompu : n’a pas pu finir' : 'Planté : n’a pas pu finir')];
+    case 'leave': return [L(ev.who, 'état', ev.ok ? 'Terminé : a rendu son travail' : ev.end === 'paused' ? 'Mis en pause par le garde-fou' : ev.end === 'memory' ? 'Mis en pause : mémoire pleine' : ev.end === 'interrupted' ? 'Interrompu : n’a pas pu finir' : 'Planté : n’a pas pu finir')];
     case 'replaced': return [L(ev.who, 'état', `Repris par ${ev.byName}`), L(ev.by, 'mission', 'Reprend la tâche d’un agent arrêté')];
     case 'state': return [L(ev.who, ev.state === 'crashed' ? 'erreur' : 'état', `${STATE_TEXT[ev.state] ?? ev.state}${ev.reason ? ` : ${ev.reason}` : ''}`)];
     case 'model': {
@@ -45,7 +45,7 @@ export function linesOf(ev: OfficeEvent, at: number, model: (who: string) => str
 /** Met à jour le passage d'un agent (index) avec un événement. */
 export function updateEntry(e: HistEntry, ev: OfficeEvent, at: number) {
   if (ev.k === 'report' && ev.who === e.id) e.report = cut(ev.text, 600);
-  if (ev.k === 'leave' && ev.who === e.id) { e.status = ev.ok ? 'done' : ev.end === 'paused' ? 'paused' : ev.end === 'interrupted' ? 'interrupted' : 'crashed'; e.endAt = at; if (ev.tokens) e.tokens = ev.tokens; e.ms = ev.ms || at - e.at; }
+  if (ev.k === 'leave' && ev.who === e.id) { e.status = ev.ok ? 'done' : ev.end === 'paused' || ev.end === 'memory' ? 'paused' : ev.end === 'interrupted' ? 'interrupted' : 'crashed'; e.endAt = at; if (ev.tokens) e.tokens = ev.tokens; e.ms = ev.ms || at - e.at; }
   if (ev.k === 'replaced' && ev.who === e.id) e.replacedBy = { id: ev.by, name: ev.byName };
   if (ev.k === 'state' && ev.who === e.id && ev.state === 'crashed') e.status = 'crashed';
   if (ev.k === 'model' && ev.who === e.id) { e.model = ev.model; e.effort = ev.effort; if (ev.from) e.switched = `${ev.from} → ${ev.model}`; }

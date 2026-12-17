@@ -146,6 +146,7 @@ function Gauge({ title, used, cap, foot }: { title: string; used: number | undef
 
 function GuardTab({ draft, setDraft }: TabProps) {
   const quota = useOffice((s) => s.quota) as Quota | null;
+  const memory = useOffice((s) => s.memory);
   const g = draft.guard;
   const set = (patch: Partial<Settings['guard']>) => setDraft({ ...draft, guard: { ...g, ...patch } });
   const fresh = (resets: number | null | undefined, used: number | undefined) => (resets && Date.now() > resets * 1000 ? 0 : used);
@@ -157,6 +158,7 @@ function GuardTab({ draft, setDraft }: TabProps) {
         <Gauge title="Fenêtre de 5 h" used={quota ? fresh(quota.resetsAt, quota.fiveHour) : undefined} cap={g.max5h} foot={<>Plafond {g.max5h} % · reset à {hhmm(quota?.resetsAt)}</>} />
         <Gauge title="Semaine" used={quota ? fresh(quota.sevenDayResetsAt, quota.sevenDay) : undefined} cap={g.maxWeek}
           foot={<>Plafond {g.maxWeek} % · reset {dayHhmm(quota?.sevenDayResetsAt)}{models.map(([m, v]) => ` · ${m[0].toUpperCase() + m.slice(1)} : ${Math.round(v.used * 100)} % de sa limite`).join('')}</>} />
+        <Gauge title="Mémoire de l’ordinateur" used={memory?.pct === null || !memory ? undefined : memory.pct / 100} cap={g.memory} foot={<>{memory?.paused ? 'Pause mémoire en cours · reprise sous 70 %' : `Pause au-delà de ${g.memory} % · reprise sous 70 %`}</>} />
       </div>
       <div className="gauge-refresh">
         <RefreshButton label="Actualiser" />
@@ -166,6 +168,8 @@ function GuardTab({ draft, setDraft }: TabProps) {
       <h4 className="set-sec">Plafonds</h4>
       <label className="slider"><span>Fenêtre de 5 h</span><input type="range" min={10} max={100} step={5} value={g.max5h} onChange={(e) => set({ max5h: Number(e.target.value) })} /><b>{g.max5h} %</b></label>
       <label className="slider"><span>Semaine</span><input type="range" min={10} max={100} step={5} value={g.maxWeek} onChange={(e) => set({ maxWeek: Number(e.target.value) })} /><b>{g.maxWeek} %</b></label>
+      <label className="slider"><span>Mémoire</span><input type="range" min={75} max={95} step={5} value={g.memory} onChange={(e) => set({ memory: Number(e.target.value) })} /><b>{g.memory} %</b></label>
+      <p className="small muted">Au-delà, « Pause mémoire » : aucun nouvel agent ni commande, l’équipe attend que la mémoire redescende sous 70 %. Tu reçois sur Telegram les 5 programmes les plus gourmands.</p>
       <h4 className="set-sec">Plafond levé à 100 %</h4>
       <div className="inline">
         <span>À partir du</span>

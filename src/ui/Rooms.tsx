@@ -50,7 +50,7 @@ function WhoState({ a, live }: { a: AgentView; live?: boolean }) {
   }
   if (a.status === 'done') return <>✓ rapport rendu</>;
   if (a.status === 'reporting') return <>📄 rend son rapport</>;
-  if (a.status === 'failed') return <>{a.end === 'paused' ? '☕ pause café' : a.end === 'interrupted' ? '⏸ interrompu' : '✕ pas fini'}</>;
+  if (a.status === 'failed') return <>{a.end === 'memory' ? '🧠 pause mémoire' : a.end === 'paused' ? '☕ pause café' : a.end === 'interrupted' ? '⏸ interrompu' : '✕ pas fini'}</>;
   return <>{live && a.act ? a.act.label : '… au travail'}</>;
 }
 

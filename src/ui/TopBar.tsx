@@ -37,6 +37,7 @@ export function TopBar() {
   const files = useOffice((s) => s.files.length);
   const plan = useOffice((s) => s.plan);
   const quota = useOffice((s) => s.quota);
+  const memory = useOffice((s) => s.memory);
   const telegram = useOffice((s) => s.telegram);
   const replaying = useOffice((s) => s.replaying);
   const connection = useOffice((s) => s.connection);
@@ -115,6 +116,14 @@ export function TopBar() {
             );
           })}
         </span>
+        {memory && memory.pct !== null && (
+          <span className={`energy mem ${memory.paused ? 'paused' : memory.pct >= memory.cap - 5 ? 'warn' : ''}`} title={memory.paused ? `Pause mémoire : ${Math.round(memory.pct)} % utilisés. L’équipe reprend sous 70 %.` : `La mémoire de l’ordinateur : ${Math.round(memory.pct)} % utilisés (pause au-delà de ${memory.cap} %).`}>
+            <span className="energy-label">Mémoire
+              <span className="energy-bar"><i style={{ width: `${Math.min(100, Math.max(3, memory.pct))}%` }} /></span>
+              {memory.paused ? 'Pause' : `${Math.round(memory.pct)} %`}
+            </span>
+          </span>
+        )}
         <button className="icon-btn txt" title="Projets : travailler dans un dossier existant" onClick={() => { sfx('open'); useOffice.setState({ modal: { kind: 'projects' } }); }}>📂<span> Projets</span></button>
         <button className={`icon-btn ${telegram?.linked ? 'on' : ''}`} title={telegram?.linked ? 'Telegram : relié' : 'Telegram : non relié (clique pour relier Max à ton téléphone)'} aria-label="Telegram" onClick={() => { sfx('open'); useOffice.setState({ modal: { kind: 'telegram' } }); }}>
           <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M21 4 3 11l6 2 2 6 3-4 5 4z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" /><path d="m9 13 8-6" fill="none" stroke="currentColor" strokeWidth="2" /></svg>

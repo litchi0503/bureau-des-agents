@@ -12,6 +12,7 @@ import type { OfficeEvent, ServerMsg } from '../shared/protocol.ts';
 import { SERENA_VERSION } from '../shared/serena.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'bureau-test-'));
+process.env.BUREAU_MEM_FILE = '/nonexistent/meminfo'; // la mémoire réelle de la machine ne met pas les tests en pause
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 const { Bureau } = await import('../server/bureau.ts');
 const fake = { path: path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake', 'claude.mjs'), version: '2.1.327' };

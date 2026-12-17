@@ -96,7 +96,11 @@ export interface GuardSettings {
   budget: number;
   /** autoriser « Ignorer le garde-fou pour cette demande » */
   allowBypass: boolean;
+  /** pause mémoire au-delà de cette part de la mémoire de l'ordinateur, en % (reprise sous 70 %) */
+  memory: number;
 }
+
+export const MEMORY_STEPS = [75, 80, 85, 90, 95];
 
 export type CrashPolicy = 'retry' | 'warn' | 'stop';
 export interface AlertSettings { crash: boolean; question: boolean; pause: boolean; done: boolean; blocked: boolean; model: boolean }
@@ -128,7 +132,7 @@ export interface Settings {
 export const COMPACT_STEPS = [100_000, 150_000, 200_000, 400_000];
 export const DEFAULT_COMPACT = 150_000;
 
-export const DEFAULT_GUARD: GuardSettings = { max5h: 80, maxWeek: 80, liftDay: 6, liftHour: 0, liftOnlyWeekend: true, budget: 0, allowBypass: false };
+export const DEFAULT_GUARD: GuardSettings = { max5h: 80, maxWeek: 80, liftDay: 6, liftHour: 0, liftOnlyWeekend: true, budget: 0, allowBypass: false, memory: 85 };
 export const DEFAULT_FOLLOW: FollowSettings = {
   pastilles: true, blockedMin: 10, onCrash: 'retry', keepMonths: 6,
   alerts: { crash: true, question: true, pause: true, done: true, blocked: false, model: false },
@@ -184,6 +188,7 @@ export function mergeSettings(cur: Settings, p: unknown): Settings {
       liftOnlyWeekend: bool(g.liftOnlyWeekend, cur.guard.liftOnlyWeekend),
       budget: num(g.budget, [0, 5, 10, 15, 25], cur.guard.budget),
       allowBypass: bool(g.allowBypass, cur.guard.allowBypass),
+      memory: num(g.memory, MEMORY_STEPS, cur.guard.memory ?? 85),
     },
     follow: {
       pastilles: bool(f.pastilles, cur.follow.pastilles),

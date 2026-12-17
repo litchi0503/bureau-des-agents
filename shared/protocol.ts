@@ -80,6 +80,9 @@ export interface MissionUsage {
  */
 export type BlockCause = 'permission' | 'command' | 'process' | 'memory' | 'services' | 'idle';
 
+/** La mémoire de l'ordinateur (Linux, WSL) : part utilisée en % (null si illisible), seuil réglé, pause en cours. */
+export interface MemInfo { pct: number | null; cap: number; paused: boolean; since?: number }
+
 export type OfficeEvent =
   | { k: 'start'; text: string }
   | { k: 'init'; model: string; auth: string }
@@ -96,7 +99,7 @@ export type OfficeEvent =
    * un agent a fini son travail et quitte son poste ; end : il n'a pas planté, il a été mis en pause par le garde-fou
    * (pause café) ou interrompu (bureau redémarré, demande arrêtée)
    */
-  | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number; end?: 'paused' | 'interrupted' }
+  | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number; end?: 'paused' | 'interrupted' | 'memory' }
   /** une vérification avant merge lancée par le bureau (tests, build…) : en cours, verte, ou rouge avec la raison */
   | { k: 'check'; name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string }
   /** Max a confié à nouveau la tâche d'un agent arrêté (pause, plantage, interruption) à un autre agent */
@@ -327,7 +330,7 @@ export type ClientMsg =
 
 // ── Serveur → navigateur ──
 export type ServerMsg =
-  | { t: 'hello'; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
+  | { t: 'hello'; memory?: MemInfo; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
   | { t: 'pause'; pause: PauseInfo | null }
   | { t: 'refresh'; refresh: RefreshInfo }
   | { t: 'resume_warn'; warn: ResumeWarn }
@@ -339,6 +342,8 @@ export type ServerMsg =
   | { t: 'versions'; missionId: string; file: string; list: VersionInfo[] }
   | { t: 'team_history'; entries: TeamEntry[] }
   | { t: 'quota'; quota: Quota }
+  /** la mémoire de l'ordinateur : part utilisée (%), seuil de la pause, pause mémoire en cours */
+  | { t: 'memory'; memory: MemInfo }
   | { t: 'settings'; settings: Settings }
   | { t: 'telegram'; status: TelegramStatus }
   /** total : le nombre d'événements du journal ; error : il n'a pas pu être lu */

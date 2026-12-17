@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { OfficeEvent, ServerMsg } from '../shared/protocol.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'bureau-fresh-'));
+process.env.BUREAU_MEM_FILE = '/nonexistent/meminfo'; // la mémoire réelle de la machine ne met pas les tests en pause
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 const argsFile = path.join(root, 'args.jsonl');
 process.env.FAKE_ARGS_FILE = argsFile;
@@ -302,4 +303,41 @@ test('Corrections 6 A3 : le hook refuse les tests en parallèle, et une seule co
   (b as unknown as { onEvent: (c: unknown, e: object) => void }).onEvent(b.current, { k: 'act_done', who: 'chef', id: 't1', ok: true });
   assert.notEqual((await bash('npm run build', 't3')).exit, 2);
   b.stop();
+});
+
+test('Corrections 6 A4 : pause mémoire au-dessus du seuil (le hook fait patienter), alerte, reprise sous 70 %', async () => {
+  const { b, msgs } = await office('memoire');
+  const { writeFileSync } = await import('node:fs');
+  const mem = path.join(root, 'meminfo');
+  const setMem = (pct: number) => writeFileSync(mem, `MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:   ${Math.round(16000000 * (1 - pct / 100))} kB\n`);
+  const alerts: string[] = [];
+  (b as unknown as { notify: (k: string, t: string) => void }).notify = (k, t) => { alerts.push(`${k}:${t}`); };
+  b.memFile = mem;
+  b.memWaitStepMs = 30;
+  setMem(50); b.memTick();
+  assert.equal(b.memInfo().pct, 50);
+  await b.start('Fais le lot AGENT');
+  const evs = () => msgs.filter((m): m is Extract<ServerMsg, { t: 'ev' }> => m.t === 'ev').map((m) => m.ev);
+  await until(() => evs().some((e) => e.k === 'act' && e.tool === 'Bash'));
+  setMem(90); b.memTick();
+  assert.ok(b.memInfo().paused);
+  assert.ok(msgs.some((m) => m.t === 'memory' && m.memory.paused));
+  assert.match(alerts.find((a) => a.startsWith('pause:')) ?? '', /Pause mémoire : l’ordinateur utilise 90 %.*Les plus gourmands : .+ Mo/);
+  // une commande pendant la pause attend la reprise
+  let done = false;
+  const hook = b.onHook({ tool_name: 'Bash', tool_input: { command: 'ls' }, tool_use_id: 'm1' }).then((r) => { done = true; return r; });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(done, false, 'la commande patiente');
+  setMem(80); b.memTick();
+  assert.ok(b.memInfo().paused, 'pas de reprise au-dessus de 70 %');
+  setMem(65); b.memTick();
+  assert.notEqual((await hook).exit, 2);
+  assert.equal(b.memInfo().paused, false);
+  // un agent qui s'arrête pendant une pause mémoire : « Pause mémoire », pas « Planté »
+  setMem(92); b.memTick();
+  b.close();
+  await until(() => evs().some((e) => e.k === 'leave'));
+  const leave = evs().find((e) => e.k === 'leave') as Extract<OfficeEvent, { k: 'leave' }>;
+  assert.equal(leave.end, 'memory');
+  setMem(40); b.memTick();
 });
