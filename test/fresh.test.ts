@@ -273,7 +273,7 @@ test('Corrections 6 A2 : un agent interrompu par un redémarrage quitte son post
 });
 
 test('Corrections 6 A2 : le compteur ne compte que les agents attendus, et Max dit ce qu’il fait', async () => {
-  const { expected, chefDoing } = await import('../src/ui/pastille.ts');
+  const { expected, chefDoing } = await import('../shared/doing.ts');
   const a = (status: string) => ({ status });
   const s = { order: ['x', 'y', 'z'], agents: { x: a('done'), y: a('failed'), z: a('working') }, check: null, chef: { act: null } } as never;
   assert.deepEqual(expected(s), { expected: 2, working: 1 });
