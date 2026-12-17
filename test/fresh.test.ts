@@ -341,3 +341,31 @@ test('Corrections 6 A4 : pause mémoire au-dessus du seuil (le hook fait patient
   assert.equal(leave.end, 'memory');
   setMem(40); b.memTick();
 });
+
+test('Corrections 6 A6 : services injoignables, la demande attend ; « Relancer les services » relance, revérifie et lance', async () => {
+  const net = await import('node:net');
+  const { b, msgs } = await office('services');
+  const dir = path.join(root, 'depot-services');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(dir, { recursive: true });
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+  g('init', '-q', '-b', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 't@example.invalid');
+  writeFileSync(path.join(dir, 'README.md'), '# t\n'); g('add', '.'); g('commit', '-q', '-m', 'départ');
+  // un port libre, fermé pour l'instant
+  const port = await new Promise<number>((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as { port: number }).port; s.close(() => r(p)); }); });
+  await b.addProject(dir);
+  const p = (await b.projectList())[0];
+  await b.updateProject(p.id, { chain: false, services: [{ name: 'Redis', host: '127.0.0.1', port, type: 'redis' }], restartCmd: 'true' });
+  await assert.rejects(b.start('Une demande', { projectId: p.id }), new RegExp(`Redis injoignable sur 127.0.0.1:${port}.*Relancer les services`));
+  assert.ok(msgs.some((m) => m.t === 'services' && m.down.length === 1 && m.canRestart));
+  assert.equal(b.current, null, 'ni agent ni test');
+  // les services reviennent (la « relance ») : le bureau revérifie et lance la demande qui attendait
+  const redis = net.createServer((sock) => sock.on('data', () => sock.write('+PONG\r\n'))).listen(port, '127.0.0.1');
+  await new Promise((r) => redis.once('listening', r));
+  try {
+    assert.match(await b.restartServices(p.id), /tout répond, l’équipe reprend/);
+    await until(() => b.current?.mission.status === 'done');
+    assert.ok(msgs.some((m) => m.t === 'services' && m.down.length === 0));
+  } finally { redis.close(); }
+});

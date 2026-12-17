@@ -15,6 +15,7 @@ import { party } from './ui/interact.ts';
 import { Rooms } from './ui/Rooms.tsx';
 import { startTour, stopTour } from './ui/tour.ts';
 import { TopBar } from './ui/TopBar.tsx';
+import { Banners } from './ui/Banners.tsx';
 
 const KONAMI = ['arrowup', 'arrowup', 'arrowdown', 'arrowdown', 'arrowleft', 'arrowright', 'arrowleft', 'arrowright', 'b', 'a'];
 
@@ -92,6 +93,7 @@ export function App() {
     <div className={`app ${vertical ? 'vertical' : ''} ${filming ? 'filming' : ''}`}>
       <div className="frame">
         <TopBar />
+        <Banners />
         <div className="main">
           <div className="stage">
             <Office />

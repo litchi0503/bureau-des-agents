@@ -138,6 +138,8 @@ interface S {
   check: { name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string; at: number } | null;
   /** la mémoire de l'ordinateur (jauge à côté de l'énergie) */
   memory: MemInfo | null;
+  /** les services injoignables, par projet (bandeau rouge) */
+  services: Record<string, { projectId: string; name: string; down: string[]; canRestart: boolean; restarting?: boolean }>;
   workMs: number;
   // l'interface
   showFinal: boolean;
@@ -227,6 +229,7 @@ export const useOffice = create<S>((set, get) => ({
   busySince: null,
   check: null,
   memory: null,
+  services: {},
   workMs: 0,
   showFinal: false,
   viewer: null,
@@ -269,7 +272,7 @@ export const useOffice = create<S>((set, get) => ({
     const s = get();
     switch (m.t) {
       case 'hello': {
-        set({ claude: m.claude, dir: m.dir, settings: m.settings, quota: m.quota, missions: m.missions, pause: m.pause ?? null, projects: m.projects ?? [], ...(m.refresh ? { refresh: m.refresh } : {}), ...(m.memory ? { memory: m.memory } : {}) });
+        set({ claude: m.claude, dir: m.dir, settings: m.settings, quota: m.quota, missions: m.missions, pause: m.pause ?? null, projects: m.projects ?? [], ...(m.refresh ? { refresh: m.refresh } : {}), ...(m.memory ? { memory: m.memory } : {}), services: Object.fromEntries((m.services ?? []).map((x) => [x.projectId, x])) });
         world.setPause(!!m.pause);
         placesFrom(m.settings);
         if (s.replaying) break;
@@ -307,6 +310,11 @@ export const useOffice = create<S>((set, get) => ({
       case 'memory':
         set({ memory: m.memory });
         break;
+      case 'services': {
+        const { t: _t, ...x } = m;
+        set({ services: { ...s.services, [m.projectId]: x } });
+        break;
+      }
       case 'agent_log':
         set({ agentLogs: { ...s.agentLogs, [`${m.missionId}|${m.who}`]: { entry: m.entry, lines: m.lines, ...(m.total !== undefined ? { total: m.total } : {}), ...(m.error ? { error: m.error } : {}) } } });
         break;

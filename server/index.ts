@@ -184,6 +184,9 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
     case 'start':
       await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined });
       break;
+    case 'services_restart':
+      send({ t: 'toast', kind: 'info', text: await bureau.restartServices(str(m.projectId, 40)) });
+      break;
     case 'resume':
       // le bouton « Reprendre » : une longue séance demande d'abord ton accord
       await bureau.resume(str(m.missionId, 40), { check: true });

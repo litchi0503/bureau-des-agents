@@ -297,6 +297,8 @@ export type ClientMsg =
   | { t: 'start'; prompt: string; bypass?: boolean; projectId?: string; contextFrom?: string }
   /** rouvrir la séance d'une mission terminée (« Reprendre ») */
   | { t: 'resume'; missionId: string }
+  /** « Relancer les services » : la commande de relance du projet (le clic vaut permission), puis une nouvelle vérification */
+  | { t: 'services_restart'; projectId: string }
   | { t: 'say'; text: string }
   | { t: 'stop' }
   /** scope : « Oui pour cette demande » (les permissions demandées par le bureau) */
@@ -339,7 +341,7 @@ export type ClientMsg =
 
 // ── Serveur → navigateur ──
 export type ServerMsg =
-  | { t: 'hello'; memory?: MemInfo; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
+  | { t: 'hello'; memory?: MemInfo; services?: { projectId: string; name: string; down: string[]; canRestart: boolean }[]; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
   | { t: 'pause'; pause: PauseInfo | null }
   | { t: 'refresh'; refresh: RefreshInfo }
   | { t: 'resume_warn'; warn: ResumeWarn }
@@ -353,6 +355,8 @@ export type ServerMsg =
   | { t: 'quota'; quota: Quota }
   /** la mémoire de l'ordinateur : part utilisée (%), seuil de la pause, pause mémoire en cours */
   | { t: 'memory'; memory: MemInfo }
+  /** les services injoignables d'un projet (vide : tout répond) ; restarting : la relance est en cours */
+  | { t: 'services'; projectId: string; name: string; down: string[]; canRestart: boolean; restarting?: boolean }
   | { t: 'settings'; settings: Settings }
   | { t: 'telegram'; status: TelegramStatus }
   /** total : le nombre d'événements du journal ; error : il n'a pas pu être lu */

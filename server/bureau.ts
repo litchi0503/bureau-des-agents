@@ -28,6 +28,7 @@ import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
 import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
 import { memStep, memUsed, topProcs } from './memory.ts';
+import { detectServices, downServices } from './services.ts';
 import { isTestCheck, killable, LONG_LABEL, runCheck, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
 import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
@@ -342,6 +343,8 @@ export class Bureau {
     setInterval(() => this.watchdog(), 30_000).unref();
     this.memTick();
     setInterval(() => this.memTick(), 15_000).unref();
+    // au démarrage du bureau : les services de chaque projet
+    for (const p of this.projects) if (p.services?.length) void this.checkServices(p).catch(() => {});
   }
 
   /**
@@ -406,7 +409,7 @@ export class Bureau {
     return {
       t: 'hello', claude: this.claudeInfo(), dir: this.dir, settings: this.settings, quota: this.quota,
       missions: this.missions(), current: c ? { mission: c.mission, log: c.log } : null, pause: this.pauseInfo(), projects: this.projects,
-      refresh: this.refreshInfo(), memory: this.memInfo(),
+      refresh: this.refreshInfo(), memory: this.memInfo(), services: this.servicesInfo(),
     };
   }
 
@@ -455,6 +458,51 @@ export class Bureau {
     }
   }
   memWaitStepMs = 5000;
+  /** les services injoignables, par projet ; ce qu'il faut relancer quand ils répondent à nouveau */
+  private svcDown = new Map<string, string[]>();
+  private afterServices: { projectId: string; run: () => Promise<unknown> } | null = null;
+  serviceTimeoutMs = 3000;
+
+  /** Vérifie les services d'un projet, prévient le navigateur (bandeau), et note l'état dans la demande en cours. */
+  async checkServices(proj: ProjectInfo): Promise<string[]> {
+    const down = proj.services?.length ? await downServices(proj.services, this.serviceTimeoutMs) : [];
+    const before = this.svcDown.get(proj.id) ?? [];
+    if (down.length) this.svcDown.set(proj.id, down); else this.svcDown.delete(proj.id);
+    if (down.length || before.length) this.broadcast({ t: 'services', projectId: proj.id, name: proj.name, down, canRestart: !!proj.restartCmd });
+    const cur = this.current;
+    if (cur && cur.mission.projectId === proj.id) cur.servicesDown = down.length ? down.join(' · ') : null;
+    return down;
+  }
+
+  servicesInfo(): { projectId: string; name: string; down: string[]; canRestart: boolean }[] {
+    return [...this.svcDown.entries()].map(([id, down]) => { const p = this.project(id); return { projectId: id, name: p?.name ?? '', down, canRestart: !!p?.restartCmd }; });
+  }
+
+  /**
+   * « Relancer les services » : la commande de relance du projet (le clic vaut permission), une nouvelle vérification,
+   * puis ce qui attendait les services repart (demande lancée ou reprise, ou Max prévenu).
+   */
+  async restartServices(projectId: string): Promise<string> {
+    const proj = this.project(projectId);
+    if (!proj) throw new Error('Ce projet n’existe plus.');
+    if (!proj.restartCmd) throw new Error('Aucune commande de relance dans la fiche du projet.');
+    this.broadcast({ t: 'services', projectId, name: proj.name, down: this.svcDown.get(projectId) ?? [], canRestart: true, restarting: true });
+    const r = await runCheck(proj.restartCmd, proj.path, 5 * 60_000, 3 * 60_000);
+    const down = await this.checkServices(proj);
+    const cur = this.current;
+    if (down.length) {
+      this.broadcast({ t: 'services', projectId, name: proj.name, down, canRestart: true });
+      return `Toujours injoignable après la relance${r.ok ? '' : ` (la commande a échoué${r.reason ? ` : ${r.reason}` : ''})`} : ${down.join(', ')}.`;
+    }
+    if (cur && cur.mission.projectId === projectId) {
+      this.record(cur, { k: 'note', who: 'chef', text: 'Services relancés : tout répond.', level: 'info' });
+      if (cur.mission.status === 'working' && cur.live?.proc.alive) cur.live.proc.send('[Message du bureau] Les services du projet (base, cache) répondent à nouveau : tu peux reprendre les tests et les agents.');
+    }
+    const next = this.afterServices?.projectId === projectId ? this.afterServices : null;
+    this.afterServices = null;
+    if (next) await next.run().catch((e) => this.broadcast({ t: 'toast', kind: 'error', text: e instanceof Error ? e.message : String(e) }));
+    return next ? 'Services relancés : tout répond, l’équipe reprend.' : 'Services relancés : tout répond.';
+  }
   /** une vérification avant merge sans aucune sortie pendant ce délai est arrêtée */
   checkSilentMs = 5 * 60_000;
 
@@ -747,6 +795,14 @@ export class Bureau {
       const tokens = await this.resumeCost(m);
       if (tokens) { this.warnResume(m, tokens, '', 'ui'); return false; }
     }
+    const rp = m.projectId ? this.project(m.projectId) : null;
+    if (rp?.services?.length) {
+      const down = await this.checkServices(rp);
+      if (down.length) {
+        this.afterServices = { projectId: rp.id, run: () => this.resume(missionId, opts) };
+        throw new Error(`${down.join(', ')} : la reprise attend. ${rp.restartCmd ? 'Clique « Relancer les services » dans le bandeau rouge.' : 'Relance-les, puis réessaie.'}`);
+      }
+    }
     await this.reopen(missionId);
     if (opts.force && this.current) this.current.resumeOk = true;
     this.broadcast(this.hello());
@@ -898,6 +954,14 @@ export class Bureau {
     if (this.current?.mission.status === 'working') throw new Error('L’équipe est déjà sur une mission. Attends qu’elle la rende, ou arrête-la.');
     const blocked = bypass ? null : this.limitReason();
     if (blocked) throw new Error(blocked.message);
+    // les services du projet (base, cache) : s'ils ne répondent pas, ni agent ni test
+    if (proj?.services?.length) {
+      const down = await this.checkServices(proj);
+      if (down.length) {
+        this.afterServices = { projectId: proj.id, run: () => this.start(prompt, opts) };
+        throw new Error(`${down.join(', ')} : la demande attend. ${proj.restartCmd ? 'Clique « Relancer les services » dans le bandeau rouge.' : 'Relance-les, puis réessaie.'}`);
+      }
+    }
     if (this.current) this.close();
 
     const now = new Date();
@@ -1546,6 +1610,7 @@ export class Bureau {
     // Serena : seulement ses outils de lecture (les écritures passent par Write et Edit, surveillés ici)
     if (isSerenaTool(tool)) return serenaToolAllowed(tool) ? pass : { exit: 2, stderr: 'Cet outil de Serena est interdit dans le bureau (lecture seule) : modifie les fichiers avec Write ou Edit, et lance les commandes avec Bash.' };
     if ((tool === 'Agent' || tool === 'Task' || tool === 'Bash') && this.memPause) await this.memWait(cur, who, tool === 'Bash' ? 'sa commande' : 'd’appeler un agent');
+    if ((tool === 'Agent' || tool === 'Task') && cur.servicesDown) return deny(`Services injoignables (${cur.servicesDown}) : pas de nouvel agent tant que ton patron ne les a pas relancés. Attends le message du bureau.`);
     if (tool === 'Agent' || tool === 'Task') return this.hookAgent(cur, input, String(p.tool_use_id ?? ''));
     let why: string | null = null;
     // un rappel ajouté au contexte de l'agent, sans bloquer l'appel (une commande longue sans redirection)
@@ -1559,6 +1624,8 @@ export class Bureau {
     if (tool === 'Bash') {
       const cmd = String(input.command ?? '');
       hint = longOutputHint(cmd);
+      // services injoignables : pas de tests (ils échoueraient pour rien)
+      if (cur.servicesDown && longKinds(cmd).some((k) => k === 'tests' || k === 'playwright')) return deny(`Services injoignables (${cur.servicesDown}) : pas de tests tant que ton patron ne les a pas relancés.`);
       // plusieurs suites de tests en même temps, ou en arrière-plan : refusé
       const par = parallelTests(cmd, input.run_in_background === true);
       if (par) { this.record(cur, { k: 'note', who, text: par, level: 'warn' }); return deny(par); }
@@ -1833,6 +1900,8 @@ export class Bureau {
       // le merge vers la base n'est permis que si lint, typage, tests et build sont verts : le bureau les lance lui-même
       const checks = proj.commands.filter((c) => c.confirmed && c.name !== 'Merge');
       if (!checks.length) return no('Merge refusé : aucune commande de vérification confirmée pour ce projet (fiche du projet, « Commandes détectées »).');
+      const down = await this.checkServices(proj);
+      if (down.length) return no(`Merge refusé : ${down.join(', ')}. Les tests échoueraient pour rien : attends que ton patron relance les services (bouton « Relancer les services »).`);
       const lim = proj.checkMinutes ?? { tests: 20, other: 10 };
       for (const c of checks) {
         this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: 'running' });
@@ -1927,6 +1996,9 @@ export class Bureau {
     if (this.projects.some((p) => p.path === abs)) throw new Error('Ce dossier est déjà un projet du bureau.');
     if (abs === this.dir || abs.startsWith(this.dir + path.sep)) throw new Error('Le dossier du bureau ne peut pas être un projet.');
     const p = await newProject(abs);
+    // un docker-compose avec Postgres ou Redis : les services à vérifier et la commande de relance sont préremplis
+    const svc = detectServices(abs);
+    if (svc && !p.services?.length) { p.services = svc.services; p.restartCmd = svc.restartCmd; }
     this.projects.push(p);
     this.save();
     await this.sendProjects();
