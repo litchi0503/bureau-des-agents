@@ -153,6 +153,11 @@ function deskSprite(role: Role, seed: number): Sprite {
       cactus(g, 2, 5);
       swatches(g, 23, 10);
       break;
+    case 'communication':
+      tablet(g, 9, 11);
+      papers(g, 2, 10, 3);
+      mug(g, 24, 11, ROLES.communication.color);
+      break;
     case 'redaction':
       laptop(g, 10, 8);
       papers(g, 2, 10, 4);

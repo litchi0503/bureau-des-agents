@@ -5,6 +5,7 @@
 //   node server/index.ts            le bureau sur http://localhost:4848
 //   node server/index.ts --open     … et l'ouvre dans le navigateur
 //   node server/index.ts --dev      seulement le pont (le bureau est servi par Vite, port 5174)
+import type { ImageIn } from './attachments.ts';
 import { existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -24,11 +25,13 @@ const DEV = args.has('--dev');
 const PORT = Number(process.env.PORT ?? 4848);
 const HOST = '127.0.0.1';
 const DEV_PORT = 5174;
+// Origines supplémentaires autorisées à ouvrir le WebSocket (liste séparée par des virgules).
+const BUREAU_ORIGINS = (process.env.BUREAU_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean);
 
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:",
   "font-src 'self' data:", "media-src 'self' blob: data:", "worker-src 'self' blob:",
-  `connect-src 'self' ws://localhost:${PORT} ws://127.0.0.1:${PORT}`, "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+  `connect-src 'self' ws://localhost:${PORT} ws://127.0.0.1:${PORT}${BUREAU_ORIGINS.filter((o) => o.startsWith('https://')).map((o) => ` wss://${o.slice(8)}`).join('')}`, "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
 ].join('; ');
 
 const TYPES: Record<string, string> = {
@@ -67,6 +70,7 @@ const telegram = new Telegram({
     // 1A 2B, OK, KO : la réponse va à la mission qui a posé la question, même terminée
     return bureau.replyFromTelegram(text, r.kind === 'ok' || r.kind === 'ko' || r.kind === 'answers');
   },
+  onPhotos: (caption, images) => bureau.photosFromTelegram(caption, images).then((r) => (r ? html(r) : r)),
   onDemande: (project, text) => bureau.remoteDemande(project, text),
   onStatus: () => bureau.statusText(),
   onStop: () => { bureau.stop(); return 'J’arrête l’équipe. ⏹'; },
@@ -145,8 +149,9 @@ async function preview(url: URL, res: http.ServerResponse) {
 
 // ── La connexion avec le bureau ──
 // Seul le bureau lui-même peut se connecter (et, en développement, la page servie par Vite).
-const allowedOrigins = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`, ...(DEV ? [`http://localhost:${DEV_PORT}`, `http://127.0.0.1:${DEV_PORT}`] : [])]);
-const wss = new WebSocketServer({ noServer: true, maxPayload: 1_000_000 });
+const allowedOrigins = new Set([`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`, ...(DEV ? [`http://localhost:${DEV_PORT}`, `http://127.0.0.1:${DEV_PORT}`] : []), ...BUREAU_ORIGINS]);
+// les images jointes (5 par message, réduites par le navigateur) passent par le WebSocket
+const wss = new WebSocketServer({ noServer: true, maxPayload: 40_000_000 });
 
 server.on('upgrade', (req, socket, head) => {
   const origin = req.headers.origin ?? '';
@@ -176,25 +181,43 @@ wss.on('connection', (ws) => {
 });
 
 const str = (v: unknown, max = 20000) => (typeof v === 'string' ? v.slice(0, max) : '');
+/** les images jointes envoyées par le navigateur (le bureau revérifie format, nombre et poids) */
+const images = (v: unknown): ImageIn[] => (Array.isArray(v) ? v.slice(0, 20).filter((x) => x && typeof x === 'object').map((x) => ({ type: str(x.type, 40), data: str(x.data, 21_000_000), caption: str(x.caption, 300), name: str(x.name, 200) })) : []);
 
 async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
   switch (m.t) {
     case 'start':
-      await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined });
+      await bureau.start(str(m.prompt), { bypass: m.bypass === true, projectId: m.projectId ? str(m.projectId, 80) : undefined, contextFrom: m.contextFrom ? str(m.contextFrom, 40) : undefined, images: images(m.images) });
+      break;
+    case 'internal_files': {
+      const missionId = str(m.missionId, 40);
+      send({ t: 'internal_files', missionId, files: await bureau.internalFiles(missionId) });
+      break;
+    }
+    case 'conversation': {
+      const missionId = str(m.missionId, 40);
+      send({ t: 'conversation', missionId, ...(await bureau.conversation(missionId)) });
+      break;
+    }
+    case 'services_restart':
+      send({ t: 'toast', kind: 'info', text: await bureau.restartServices(str(m.projectId, 40)) });
       break;
     case 'resume':
       // le bouton « Reprendre » : une longue séance demande d'abord ton accord
       await bureau.resume(str(m.missionId, 40), { check: true });
       break;
     case 'resume_choice':
-      send({ t: 'toast', kind: 'info', text: await bureau.resumeChoice(m.choice === 'force' ? 'force' : 'summary', str(m.missionId, 40)) });
+      send({ t: 'toast', kind: 'info', text: await bureau.resumeChoice(m.choice === 'force' ? 'force' : 'summary', str(m.missionId, 40), typeof m.text === 'string' ? m.text.slice(0, 100_000) : undefined) });
       break;
     case 'refresh_quota':
       send({ t: 'toast', kind: 'info', text: await bureau.refreshQuota() });
       break;
-    case 'say':
-      bureau.say(str(m.text));
+    case 'say': {
+      const imgs = images(m.images);
+      if (imgs.length) await bureau.sayWithImages(str(m.text), imgs);
+      else bureau.say(str(m.text));
       break;
+    }
     case 'stop':
       bureau.stop();
       break;
@@ -235,8 +258,14 @@ async function handle(m: ClientMsg, send: (m: ServerMsg) => void) {
       break;
     case 'agent_log': {
       const missionId = str(m.missionId, 40), who = str(m.who, 100);
-      const { entry, lines } = await bureau.history.agentLog(missionId, who);
-      send({ t: 'agent_log', missionId, who, entry, lines });
+      const limit = Math.max(50, Math.min(20000, Number(m.limit) || 200));
+      // toujours une réponse (même en erreur) : la fiche n'attend jamais « Chargement… » pour rien
+      try {
+        const { entry, lines, total } = await bureau.history.agentLog(missionId, who, limit);
+        send({ t: 'agent_log', missionId, who, entry, lines, total });
+      } catch (e) {
+        send({ t: 'agent_log', missionId, who, entry: null, lines: [], error: e instanceof Error ? e.message : String(e) });
+      }
       break;
     }
     case 'history_search': {

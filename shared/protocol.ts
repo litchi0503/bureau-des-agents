@@ -6,9 +6,9 @@
  * Les pôles du bureau. « chef » = Max, l'agent principal, celui à qui tu parles.
  * (Les anciennes missions peuvent contenir « analyse » : il est rangé dans Recherche, voir normRole.)
  */
-export type Role = 'chef' | 'recherche' | 'design' | 'code' | 'relecture' | 'redaction' | 'renfort';
+export type Role = 'chef' | 'recherche' | 'design' | 'code' | 'relecture' | 'redaction' | 'communication' | 'renfort';
 
-/** Les six pôles qu'on règle (le renfort, c'est un agent inconnu du bureau). */
+/** Les sept pôles qu'on règle (le renfort, c'est un agent inconnu du bureau). */
 export type Pole = Exclude<Role, 'renfort'>;
 
 /** Ce que fait un agent à un instant : sert à l'animation, à l'icône et à la bulle. */
@@ -74,6 +74,24 @@ export interface MissionUsage {
  * Ce qui se passe dans le bureau. `who` vaut « chef » ou l'identifiant d'un agent de l'équipe
  * (l'identifiant de l'appel Agent qui l'a fait venir).
  */
+/**
+ * Pourquoi un agent est « bloqué » : il attend ta permission, une commande tourne depuis longtemps, son processus est
+ * arrêté, la pause mémoire, des services injoignables, ou (en dernier recours) aucune action depuis le délai réglé.
+ */
+export type BlockCause = 'permission' | 'command' | 'process' | 'memory' | 'services' | 'idle';
+
+/** La mémoire de l'ordinateur (Linux, WSL) : part utilisée en % (null si illisible), seuil réglé, pause en cours. */
+export interface MemInfo { pct: number | null; cap: number; paused: boolean; since?: number }
+
+/**
+ * Une ligne de conversation.jsonl (dossier de la demande) : un message complet de toi, de Max ou du bureau, son canal
+ * (bureau ou Telegram), ou le début d'une nouvelle séance de Max (kind: 'session'). images : les pièces jointes.
+ */
+/** Une image jointe, réduite par le navigateur (1 568 px au plus, JPEG ou PNG, sans métadonnées), en base64. */
+export interface ImageOut { type: 'image/jpeg' | 'image/png'; data: string; caption?: string; name?: string }
+
+export interface ConvLine { at: number; who: 'toi' | 'max' | 'bureau'; via: 'bureau' | 'telegram'; text: string; kind?: 'session'; images?: string[] }
+
 export type OfficeEvent =
   | { k: 'start'; text: string }
   | { k: 'init'; model: string; auth: string }
@@ -86,8 +104,15 @@ export type OfficeEvent =
   | { k: 'act_done'; who: string; id: string; ok: boolean }
   /** le rapport qu'un agent rend au chef */
   | { k: 'report'; who: string; text: string }
-  /** un agent a fini son travail et quitte son poste */
-  | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number }
+  /**
+   * un agent a fini son travail et quitte son poste ; end : il n'a pas planté, il a été mis en pause par le garde-fou
+   * (pause café) ou interrompu (bureau redémarré, demande arrêtée)
+   */
+  | { k: 'leave'; who: string; ok: boolean; tokens: number; tools: number; ms: number; end?: 'paused' | 'interrupted' | 'memory' }
+  /** une vérification avant merge lancée par le bureau (tests, build…) : en cours, verte, ou rouge avec la raison */
+  | { k: 'check'; name: string; cmd: string; state: 'running' | 'ok' | 'fail'; reason?: string }
+  /** Max a confié à nouveau la tâche d'un agent arrêté (pause, plantage, interruption) à un autre agent */
+  | { k: 'replaced'; who: string; by: string; byName: string }
   /** un échange avec le modèle : ses jetons (context = la taille du contexte relu à cet échange) */
   | { k: 'usage'; who: string; model: string; input: number; output: number; cacheWrite: number; cacheRead: number }
   | { k: 'file'; file: FileInfo; isNew: boolean }
@@ -98,7 +123,10 @@ export type OfficeEvent =
   /** une note du bureau dans le journal d'un agent (un appel refusé par le garde-fou, une relance…) */
   | { k: 'note'; who: string; text: string; level: 'info' | 'warn' | 'error' }
   /** un changement d'état noté par le bureau (bloqué, planté, en attente d'une place, pause café…) */
-  | { k: 'state'; who: string; state: AgentState; reason?: string }
+  /**
+   * l'état noté par le bureau ; pour « bloqué » : cause (pourquoi), since (depuis quand, ms), detail (la commande…)
+   */
+  | { k: 'state'; who: string; state: AgentState; reason?: string; cause?: BlockCause; since?: number; detail?: string }
   /** le modèle et la puissance d'un agent ; « from » = une bascule (le quota de l'autre modèle est plein) */
   | { k: 'model'; who: string; model: string; effort: string; from?: string; reason?: string }
   | { k: 'error'; message: string };
@@ -118,7 +146,8 @@ export interface ClaudeInfo { found: boolean; version?: string; path?: string }
 export interface VersionInfo { id: string; at: number; size: number; by: string }
 
 /** Une ligne de l'historique d'un agent : l'heure, le type, le détail, le modèle. */
-export interface HistLine { at: number; type: 'action' | 'erreur' | 'état' | 'modèle' | 'mission' | 'rapport' | 'message' | 'note'; detail: string; model?: string }
+/** full : la ligne entière, quand detail a été coupé (« … ») */
+export interface HistLine { at: number; type: 'action' | 'erreur' | 'état' | 'modèle' | 'mission' | 'rapport' | 'message' | 'note'; detail: string; full?: string; model?: string }
 
 /** Un passage d'un agent au bureau, dans l'historique sur disque (fenêtre 👥). */
 export interface HistEntry {
@@ -132,8 +161,10 @@ export interface HistEntry {
   prompt?: string;
   at: number;
   endAt?: number;
-  /** interrupted : le bureau a été coupé pendant qu'il travaillait */
-  status: 'working' | 'done' | 'crashed' | 'interrupted';
+  /** interrupted : le bureau a été coupé pendant qu'il travaillait ; paused : mis en pause par le garde-fou */
+  status: 'working' | 'done' | 'crashed' | 'interrupted' | 'paused';
+  /** sa tâche a été reprise par un autre agent (son identifiant et son nom) */
+  replacedBy?: { id: string; name: string };
   model?: string;
   effort?: string;
   switched?: string;
@@ -169,6 +200,9 @@ export interface Quota {
 }
 
 /** Un projet : un dossier existant (souvent un dépôt git) dans lequel l'équipe travaille. */
+/** Un service du projet à vérifier : Redis (PING), Postgres (SSLRequest) ou une simple connexion TCP. */
+export interface ServiceCheck { name: string; host: string; port: number; type: 'postgres' | 'redis' | 'tcp' }
+
 export interface ProjectInfo {
   id: string;
   name: string;
@@ -201,12 +235,36 @@ export interface ProjectInfo {
   serena?: boolean;
   /** calculé : uv est installé (sinon Serena ne peut pas être lancé) */
   serenaUv?: boolean;
+  /** durée maximale des vérifications avant merge, en minutes (tests : 20, le reste : 10 si absent) */
+  checkMinutes?: { tests: number; other: number };
+  /** les services à vérifier (base, cache…) avant de lancer l'équipe et les vérifications */
+  services?: ServiceCheck[];
+  /** la commande qui relance les services (bouton « Relancer les services » ; le clic vaut permission) */
+  restartCmd?: string;
   busy?: boolean;
   missionId?: string;
 }
 
 /** Une ligne du carnet de Max. */
 export interface BacklogRow { id: string; title: string; step: string; state: string; wait: string }
+
+/** Une demande du projet suivie par le bureau (liste du Carnet), avec sa consommation. */
+export interface CarnetRequest {
+  missionId: string;
+  /** le numéro de la demande (D-001…), ou '' pour une ancienne demande sans numéro */
+  id: string;
+  title: string;
+  at: number;
+  /** l'étape lue dans le carnet (si la demande y est), sinon '' */
+  step: string;
+  status: MissionStatus;
+  /** total des jetons (Max et ses agents, toutes les séances) */
+  tokens: number;
+  /** la part de relecture de contexte, en % */
+  cacheReadPct: number;
+  /** l'agent le plus coûteux : son nom et ses jetons */
+  top: { name: string; tokens: number } | null;
+}
 
 /** Le carnet d'un projet, tel que l'écran « Carnet » l'affiche. */
 export interface CarnetInfo {
@@ -227,6 +285,8 @@ export interface CarnetInfo {
   toValidate: string;
   /** les demandes passées du carnet (N° → mission), pour « Rejouer » et « Reprendre » */
   missions: Record<string, { missionId: string; working: boolean; tokens?: number }>;
+  /** toutes les demandes du projet suivies par le bureau, de la plus récente à la plus ancienne */
+  requests: CarnetRequest[];
 }
 
 /** La pause café en cours : quelle demande, et quand elle reprend (ms). */
@@ -243,10 +303,16 @@ export interface TelegramStatus { linked: boolean; step: 'none' | 'token' | 'sta
 
 // ── Navigateur → serveur ──
 export type ClientMsg =
-  | { t: 'start'; prompt: string; bypass?: boolean; projectId?: string; contextFrom?: string }
+  | { t: 'start'; prompt: string; bypass?: boolean; projectId?: string; contextFrom?: string; images?: ImageOut[] }
   /** rouvrir la séance d'une mission terminée (« Reprendre ») */
   | { t: 'resume'; missionId: string }
-  | { t: 'say'; text: string }
+  /** la conversation complète d'une demande (panneau « Conversation ») */
+  | { t: 'conversation'; missionId: string }
+  /** les notes internes (interne/) d'une demande, sur demande (elles ne sont pas suivies comme des rendus) */
+  | { t: 'internal_files'; missionId: string }
+  /** « Relancer les services » : la commande de relance du projet (le clic vaut permission), puis une nouvelle vérification */
+  | { t: 'services_restart'; projectId: string }
+  | { t: 'say'; text: string; images?: ImageOut[] }
   | { t: 'stop' }
   /** scope : « Oui pour cette demande » (les permissions demandées par le bureau) */
   | { t: 'answer'; requestId: string; allow: boolean; scope?: 'once' | 'request' }
@@ -260,7 +326,8 @@ export type ClientMsg =
   | { t: 'replay'; missionId: string }
   | { t: 'settings'; settings: Partial<Settings> }
   /** le journal d'un agent (sa fiche), et une page de l'historique de l'équipe (👥) */
-  | { t: 'agent_log'; missionId: string; who: string }
+  /** le journal d'un agent : les « limit » derniers événements (200 par défaut) */
+  | { t: 'agent_log'; missionId: string; who: string; limit?: number }
   | { t: 'history_search'; q: string; page: number }
   /** les projets, le choix d'un dossier, le carnet */
   | { t: 'projects' }
@@ -283,11 +350,12 @@ export type ClientMsg =
   /** « Actualiser » : mesurer tout de suite la consommation réelle (et lever la pause si on est sous le plafond) */
   | { t: 'refresh_quota' }
   /** la réponse à l'avertissement avant une reprise coûteuse */
-  | { t: 'resume_choice'; missionId: string; choice: 'summary' | 'force' };
+  /** text : ton message, tel que tu l'as relu et peut-être modifié dans la fenêtre */
+  | { t: 'resume_choice'; missionId: string; choice: 'summary' | 'force'; text?: string };
 
 // ── Serveur → navigateur ──
 export type ServerMsg =
-  | { t: 'hello'; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
+  | { t: 'hello'; memory?: MemInfo; services?: { projectId: string; name: string; down: string[]; canRestart: boolean }[]; claude: ClaudeInfo; dir: string; settings: Settings; quota: Quota | null; missions: MissionInfo[]; current: { mission: MissionInfo; log: Logged[] } | null; build?: string; pause: PauseInfo | null; projects: ProjectInfo[]; refresh?: RefreshInfo }
   | { t: 'pause'; pause: PauseInfo | null }
   | { t: 'refresh'; refresh: RefreshInfo }
   | { t: 'resume_warn'; warn: ResumeWarn }
@@ -299,9 +367,17 @@ export type ServerMsg =
   | { t: 'versions'; missionId: string; file: string; list: VersionInfo[] }
   | { t: 'team_history'; entries: TeamEntry[] }
   | { t: 'quota'; quota: Quota }
+  /** la mémoire de l'ordinateur : part utilisée (%), seuil de la pause, pause mémoire en cours */
+  | { t: 'memory'; memory: MemInfo }
+  /** since : l'historique ne commence qu'à cette date (demande plus ancienne que conversation.jsonl) */
+  | { t: 'conversation'; missionId: string; lines: ConvLine[]; since?: number; rebuilt?: boolean }
+  | { t: 'internal_files'; missionId: string; files: FileInfo[] }
+  /** les services injoignables d'un projet (vide : tout répond) ; restarting : la relance est en cours */
+  | { t: 'services'; projectId: string; name: string; down: string[]; canRestart: boolean; restarting?: boolean }
   | { t: 'settings'; settings: Settings }
   | { t: 'telegram'; status: TelegramStatus }
-  | { t: 'agent_log'; missionId: string; who: string; entry: HistEntry | null; lines: HistLine[] }
+  /** total : le nombre d'événements du journal ; error : il n'a pas pu être lu */
+  | { t: 'agent_log'; missionId: string; who: string; entry: HistEntry | null; lines: HistLine[]; total?: number; error?: string }
   | { t: 'history_page'; q: string; page: number; total: number; entries: HistEntry[] }
   | { t: 'projects'; list: ProjectInfo[] }
   | { t: 'browse'; path: string; parent: string | null; dirs: string[] }

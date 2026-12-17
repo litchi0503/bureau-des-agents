@@ -60,7 +60,7 @@ export function playReplay(mission: MissionInfo, log: Logged[], speed = 1, opts:
   const st = useOffice.getState();
   useOffice.setState({ replaying: true });
   // une mission enregistrée a pu appeler plus d'agents que les places d'aujourd'hui : en rediffusion, chaque îlot a ses 3 chaises
-  setPlaces({ recherche: 3, design: 3, code: 3, relecture: 3, redaction: 3 });
+  setPlaces({ recherche: 3, design: 3, code: 3, relecture: 3, redaction: 3, communication: 3 });
   st.resetMission({ ...mission, status: 'working' });
   let cancelled = false;
   let timer: ReturnType<typeof setTimeout> | null = null;

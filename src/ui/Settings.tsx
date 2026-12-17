@@ -6,21 +6,21 @@ import { POLES, ROLES } from '../../shared/activity.ts';
 import type { Pole, Quota } from '../../shared/protocol.ts';
 import {
   EFFORTS, MODELS, PRESET_TEAMS, PRESETS, presetOf, cloneTeam, type AlertSettings, type ModelId, type Settings,
-  COMPACT_STEPS, DEFAULT_COMPACT,
+  COMPACT_STEPS, DEFAULT_COMPACT, FRESH_STEPS, DEFAULT_FRESH, ATTACH_PER_MESSAGE, ATTACH_PER_REQUEST, DEFAULT_ATTACH,
 } from '../../shared/settings.ts';
 import { applySound } from '../audio/sound.ts';
 import { sfx } from '../audio/sfx.ts';
-import { savePref, useOffice } from '../state/store.ts';
+import { guardedClose, savePref, useDirty, useOffice } from '../state/store.ts';
 import { tilde } from './format.ts';
 import { RefreshButton } from './Refresh.tsx';
 
 type Tab = 'team' | 'guard' | 'follow' | 'show';
 const TABS: [Tab, string][] = [['team', 'Équipe'], ['guard', 'Garde-fou'], ['follow', 'Suivi'], ['show', 'Spectacle']];
 
-const INI: Record<Pole, string> = { chef: 'M', recherche: 'R', design: 'D', code: 'C', relecture: 'L', redaction: 'É' };
+const INI: Record<Pole, string> = { chef: 'M', recherche: 'R', design: 'D', code: 'C', relecture: 'L', redaction: 'É', communication: 'O' };
 const ROLE_SUB: Record<Pole, string> = {
   chef: 'Chef et plan technique', recherche: 'Client, concurrents, docs', design: 'Maquettes, charte',
-  code: 'Développement', relecture: 'Tests, comparaison maquette', redaction: 'Cahier des charges, docs',
+  code: 'Développement', relecture: 'Tests, comparaison maquette', redaction: 'Cahier des charges, docs', communication: 'Posts, pubs, site vitrine',
 };
 
 export function SettingsPanel() {
@@ -30,9 +30,10 @@ export function SettingsPanel() {
   const [draft, setDraft] = useState<Settings>(settings);
   // à chaque ouverture, on repart des réglages enregistrés
   useEffect(() => { if (open) setDraft(settings); }, [open, settings]);
+  useDirty(open && JSON.stringify(draft) !== JSON.stringify(settings));
   if (!open) return null;
-  const close = () => useOffice.setState({ settingsOpen: false });
-  const save = () => { sfx('click'); useOffice.getState().send({ t: 'settings', settings: draft }); close(); };
+  const close = () => guardedClose(() => useOffice.setState({ settingsOpen: false }));
+  const save = () => { sfx('click'); useOffice.getState().send({ t: 'settings', settings: draft }); useOffice.setState({ settingsOpen: false, dirtyForm: false }); };
   return (
     <div className="modal-back" onClick={close}>
       <div className="modal settings2" role="dialog" aria-label="Réglages du bureau" onClick={(e) => e.stopPropagation()}>
@@ -124,6 +125,13 @@ function TeamTab({ draft, setDraft }: TabProps) {
         </select>
         <small className="muted">Au-delà, Claude Code résume la conversation de la séance. Plus c’est bas, moins chaque action coûte (tout le contexte est relu à chaque action).</small>
       </div>
+      <div className="field">
+        <span>Max repart à neuf entre deux étapes au-delà de</span>
+        <select value={draft.freshAt ?? DEFAULT_FRESH} onChange={(e) => setDraft({ ...draft, freshAt: Number(e.target.value) })} aria-label="Max repart à neuf entre deux étapes au-delà de">
+          {FRESH_STEPS.map((n) => <option key={n} value={n}>{n.toLocaleString('fr-FR')} jetons{n === DEFAULT_FRESH ? ' (conseillé)' : ''}</option>)}
+        </select>
+        <small className="muted">En fin d’étape ou après ta validation, Max écrit toujours etat.md. Il ne repart dans une séance neuve que si son contexte dépasse ce seuil ; sinon il garde sa séance (moins cher). En cours d’étape, il repart à neuf au-delà de 80 000 jetons.</small>
+      </div>
     </>
   );
 }
@@ -146,6 +154,7 @@ function Gauge({ title, used, cap, foot }: { title: string; used: number | undef
 
 function GuardTab({ draft, setDraft }: TabProps) {
   const quota = useOffice((s) => s.quota) as Quota | null;
+  const memory = useOffice((s) => s.memory);
   const g = draft.guard;
   const set = (patch: Partial<Settings['guard']>) => setDraft({ ...draft, guard: { ...g, ...patch } });
   const fresh = (resets: number | null | undefined, used: number | undefined) => (resets && Date.now() > resets * 1000 ? 0 : used);
@@ -157,6 +166,7 @@ function GuardTab({ draft, setDraft }: TabProps) {
         <Gauge title="Fenêtre de 5 h" used={quota ? fresh(quota.resetsAt, quota.fiveHour) : undefined} cap={g.max5h} foot={<>Plafond {g.max5h} % · reset à {hhmm(quota?.resetsAt)}</>} />
         <Gauge title="Semaine" used={quota ? fresh(quota.sevenDayResetsAt, quota.sevenDay) : undefined} cap={g.maxWeek}
           foot={<>Plafond {g.maxWeek} % · reset {dayHhmm(quota?.sevenDayResetsAt)}{models.map(([m, v]) => ` · ${m[0].toUpperCase() + m.slice(1)} : ${Math.round(v.used * 100)} % de sa limite`).join('')}</>} />
+        <Gauge title="Mémoire de l’ordinateur" used={memory?.pct === null || !memory ? undefined : memory.pct / 100} cap={g.memory} foot={<>{memory?.paused ? 'Pause mémoire en cours · reprise sous 70 %' : `Pause au-delà de ${g.memory} % · reprise sous 70 %`}</>} />
       </div>
       <div className="gauge-refresh">
         <RefreshButton label="Actualiser" />
@@ -166,6 +176,8 @@ function GuardTab({ draft, setDraft }: TabProps) {
       <h4 className="set-sec">Plafonds</h4>
       <label className="slider"><span>Fenêtre de 5 h</span><input type="range" min={10} max={100} step={5} value={g.max5h} onChange={(e) => set({ max5h: Number(e.target.value) })} /><b>{g.max5h} %</b></label>
       <label className="slider"><span>Semaine</span><input type="range" min={10} max={100} step={5} value={g.maxWeek} onChange={(e) => set({ maxWeek: Number(e.target.value) })} /><b>{g.maxWeek} %</b></label>
+      <label className="slider"><span>Mémoire</span><input type="range" min={75} max={95} step={5} value={g.memory} onChange={(e) => set({ memory: Number(e.target.value) })} /><b>{g.memory} %</b></label>
+      <p className="small muted">Au-delà, « Pause mémoire » : aucun nouvel agent ni commande, l’équipe attend que la mémoire redescende sous 70 %. Tu reçois sur Telegram les 5 programmes les plus gourmands.</p>
       <h4 className="set-sec">Plafond levé à 100 %</h4>
       <div className="inline">
         <span>À partir du</span>
@@ -225,6 +237,14 @@ function FollowTab({ draft, setDraft }: TabProps) {
           <option value="warn">M’avertir seulement</option>
           <option value="stop">Arrêter la demande</option>
         </select>
+      </div>
+      <h4 className="set-sec">Images jointes</h4>
+      <div className="inline">
+        <span>Au plus</span>
+        <select aria-label="Images par message" value={draft.attachments?.perMessage ?? DEFAULT_ATTACH.perMessage} onChange={(e) => setDraft({ ...draft, attachments: { ...(draft.attachments ?? DEFAULT_ATTACH), perMessage: Number(e.target.value) } })}>{ATTACH_PER_MESSAGE.map((n) => <option key={n} value={n}>{n}</option>)}</select>
+        <span>par message et</span>
+        <select aria-label="Images par demande" value={draft.attachments?.perRequest ?? DEFAULT_ATTACH.perRequest} onChange={(e) => setDraft({ ...draft, attachments: { ...(draft.attachments ?? DEFAULT_ATTACH), perRequest: Number(e.target.value) } })}>{ATTACH_PER_REQUEST.map((n) => <option key={n} value={n}>{n}</option>)}</select>
+        <span>par demande. Max les confie à ses agents, 10 au plus par agent.</span>
       </div>
       <h4 className="set-sec">Alertes Telegram {!linked && <span className="muted small">(relie d’abord Telegram : icône en haut)</span>}</h4>
       <div className="alerts-grid">

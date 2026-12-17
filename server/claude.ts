@@ -101,6 +101,13 @@ export class ClaudeProcess {
   }
 
   get alive() { return !!this.proc && !this.exited; }
+  /** le processus existe-t-il encore vraiment (vérifié auprès du système, pas seulement d'après nos événements) ? */
+  get running(): boolean {
+    const pid = this.proc?.pid;
+    if (!pid || this.exited) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  }
+  get pid(): number | undefined { return this.proc?.pid; }
 
   start() {
     const o = this.opts;

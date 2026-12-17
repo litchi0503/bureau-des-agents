@@ -1,6 +1,6 @@
 // Les fenêtres par-dessus le bureau : la carte du rendu final, la lecture d'un fichier,
 // les missions précédentes, les réglages, et les petites notifications.
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { sfx } from '../audio/sfx.ts';
 import { resumeMission } from '../net/link.ts';
 import { useOffice } from '../state/store.ts';
@@ -181,22 +181,41 @@ export function ResumeFailed() {
 /**
  * Reprendre cette séance renverrait beaucoup de jetons (longue séance, cache expiré) : deux choix, le résumé par défaut.
  */
+/**
+ * Reprendre une longue séance ? La fenêtre ne se ferme que par ses boutons ou Échap (pas par un clic à côté) ;
+ * Annuler (ou ×, ou Échap) rend ton message au champ de saisie, en entier. Tu peux le modifier ici avant de choisir.
+ */
 export function ResumeWarn() {
   const w = useOffice((s) => s.resumeWarn);
   const send = useOffice((s) => s.send);
+  const [text, setText] = useState('');
+  useEffect(() => { setText(w?.text ?? ''); }, [w]);
+  useEffect(() => {
+    if (!w) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); } };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  });
   if (!w) return null;
-  const close = () => useOffice.setState({ resumeWarn: null });
-  const choose = (choice: 'summary' | 'force') => { sfx('click'); send({ t: 'resume_choice', missionId: w.missionId, choice }); close(); };
+  const done = () => useOffice.setState({ resumeWarn: null });
+  // rien n'est perdu : ton message revient dans le champ (et dans son brouillon)
+  function cancel() { sfx('click'); useOffice.setState({ resumeWarn: null, ...(text.trim() ? { draft: text } : {}) }); }
+  const choose = (choice: 'summary' | 'force') => { sfx('click'); send({ t: 'resume_choice', missionId: w.missionId, choice, text }); done(); };
   const n = (Math.round(w.tokens / 1000) * 1000).toLocaleString('fr-FR');
   return (
-    <div className="modal-back" onClick={close}>
-      <div className="modal small-modal" role="alertdialog" aria-labelledby="rw-title" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head"><b id="rw-title">Reprendre « {w.title} » ?</b><button className="close" onClick={close} aria-label="Fermer">×</button></div>
+    <div className="modal-back">
+      <div className="modal small-modal sheet" role="alertdialog" aria-modal="true" aria-labelledby="rw-title">
+        <div className="modal-head"><b id="rw-title">Reprendre « {w.title} » ?</b><button className="close" onClick={cancel} aria-label="Annuler">×</button></div>
         <div className="modal-body">
           <p>Reprendre cette séance va renvoyer environ <b>{n} jetons</b>.</p>
           <p className="small muted">La séance est longue : toute la conversation repart au modèle, et ça peut vider ta fenêtre de 5 h. Avec un résumé, Max écrit 30 lignes sur ce qui est fait, et la nouvelle demande part de là.</p>
-          {w.text && <p className="small">Ton message : « {w.text.length > 160 ? w.text.slice(0, 159) + '…' : w.text} »</p>}
-          <div className="row">
+          {w.text && (
+            <label className="rw-text">Ton message (tu peux le modifier)
+              <textarea value={text} rows={Math.min(10, Math.max(3, text.split('\n').length + 1))} onChange={(e) => setText(e.target.value)} />
+            </label>
+          )}
+          <div className="row wrap">
+            <button className="btn" onClick={cancel}>Annuler</button>
             <button className="btn" onClick={() => choose('force')}>Reprendre quand même</button>
             <button className="btn primary" autoFocus onClick={() => choose('summary')}>Nouvelle demande avec un résumé</button>
           </div>

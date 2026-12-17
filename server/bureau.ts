@@ -12,10 +12,11 @@ import { appendFile, copyFile, mkdir, readdir, readFile, rename, stat, unlink, w
 import os from 'node:os';
 import path from 'node:path';
 import { countStats, emptyStats, normRole, roleOfType, ROLES } from '../shared/activity.ts';
-import type { AgentState, ClaudeInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
+import type { AgentState, ClaudeInfo, ConvLine, MemInfo, FileInfo, Logged, MissionInfo, OfficeEvent, Pole, Quota, RefreshInfo, Role, ServerMsg, Settings, TeamEntry, VersionInfo } from '../shared/protocol.ts';
 import { ClaudeProcess, Normalizer, quotaFromEvent, type ClaudeBinary, type TurnResult } from './claude.ts';
-import { agentsJson, ALWAYS_ALLOWED, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
-import { defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
+import { checkImages, citedImages, countAttached, imagesNote, MAX_IMAGES_PER_AGENT, saveImages, type ImageIn } from './attachments.ts';
+import { agentsJson, ALWAYS_ALLOWED, COMM_SKILLS_DIR, chefPrompt, poleModel, SESSION_TOOLS } from './team.ts';
+import { DEFAULT_FRESH, defaultSettings, lightRequest, mergeSettings, migrateTeam, modelFamily, modelLabel, modelRank, type ModelId } from '../shared/settings.ts';
 import { checkReviewBash, checkReviewWrite } from './policy.ts';
 import { guardDecision } from './guard.ts';
 import { History } from './history.ts';
@@ -27,7 +28,11 @@ import type { ProjectBrief } from './team.ts';
 import { excludeSerenaDir, findUvx, uvxBin } from './serena.ts';
 import { isSerenaTool, SERENA_ALLOWED, SERENA_DENIED, SERENA_VERSION, serenaMcpConfig, serenaToolAllowed } from '../shared/serena.ts';
 import type { BacklogRow, CarnetInfo, ProjectInfo } from '../shared/protocol.ts';
-import { blockedFor, chefLastActivity, crashReason, resultError } from './watchdog.ts';
+import { memStep, memUsed, topProcs } from './memory.ts';
+import { detectServices, downServices } from './services.ts';
+import { deletionLabel, deletionTargets, trackedAmong } from './deletions.ts';
+import { isTestCheck, killable, LONG_LABEL, runCheck, longKinds, parallelTests, RUN_RULE, sessionProcs, shortName, toStop } from './runs.ts';
+import { blockReason, chefLastActivity, crashReason, resultError } from './watchdog.ts';
 import { kTokens, resumeRisky, sessionUsage } from './economy.ts';
 import { addUsage, CONTEXT_ALERT, emptyUsage, tokensOf, totalUsage, usageLine } from '../shared/usage.ts';
 
@@ -56,6 +61,9 @@ sur toi, avec tes mots, comme si tu briefais de nouveaux collègues.
 - Réponds-moi en français, simplement.
 - Va droit au but : je veux des livrables prêts à servir.
 - Range tout dans le dossier de la mission, avec des noms de fichiers clairs.
+- Un seul lancement de tests à la fois. Pour un test instable : ce fichier seulement, en séquence, 3 fois au plus.
+- Arrête tout serveur, navigateur ou processus que tu as lancé avant de rendre ton rapport.
+- Les images que je joins (dossier pieces-jointes/) : Max ne les ouvre pas, il les confie aux agents qui en ont besoin, 10 au plus par agent.
 `;
 
 const README = `# Le Bureau des agents
@@ -82,6 +90,16 @@ function initialSettings(): Settings {
   return s;
 }
 const IDLE_STOP_MS = 15 * 60 * 1000;
+/** au-delà, Max écrit etat.md et repart dans une séance neuve (dès la fin de l'action en cours) */
+export const CHEF_FRESH_TOKENS = 80_000;
+/** la ligne qui finit un tour de Max quand une étape est terminée : le bureau le relance dans une séance neuve */
+const STEP_DONE = /(^|\n)[ \t]*\[Étape terminée\][ \t]*\.?[ \t]*$/;
+const STEP_MARK = /\n?[ \t]*\[Étape terminée\][ \t]*\.?[ \t]*$/;
+/** la mémoire de Max entre deux séances, dans le dossier de la demande */
+const etatFile = (m: MissionInfo) => path.join(m.folder, 'etat.md');
+const hasEtat = (m: MissionInfo) => FRESH && existsSync(etatFile(m));
+/** BUREAU_FRESH=off (pour mesurer) : mêmes étapes, mais Max garde sa séance (l'ancien comportement) */
+const FRESH = process.env.BUREAU_FRESH !== 'off';
 const MAX_LOG = 8000;
 const MAX_MISSIONS = 300;
 
@@ -104,7 +122,22 @@ function whenFr(ms: number): string {
 }
 
 /** Garde-fous pour ne pas vider l'abonnement : plafond de l'énergie 5 h, et part maximale d'une mission. */
-const PAUSE_RESUME_TEXT = 'La pause café est finie : l’énergie est rechargée. Reprends exactement là où l’équipe s’était arrêtée, sans refaire ce qui est déjà fait, et mène la mission à son terme.';
+const PAUSE_RESUME_TEXT = 'La pause café est finie : l’énergie est rechargée. Reprends exactement là où l’équipe s’était arrêtée, sans refaire ce qui est déjà fait, et mène la mission à son terme. Une commande a pu être coupée en cours d’exécution (« stopped while running… may have run in part ») : avant de refaire quoi que ce soit, fais vérifier l’état réel (git status, git diff, fichiers déjà écrits), et rappelle-le dans le brief de l’agent qui reprend la tâche.';
+/** ajouté au brief d'un agent qui reprend la tâche d'un agent arrêté (pause café, plantage, interruption) */
+const TAKEOVER_TEXT = '\n\n[Message du bureau] Tu reprends la tâche d’un agent arrêté en cours de route : une de ses commandes a pu s’exécuter en partie. Avant de refaire quoi que ce soit, vérifie l’état réel (git status, git diff, les fichiers déjà écrits), puis continue à partir de là.';
+/** après le début d'une pause café, un agent qui s'arrête est « mis en pause », jamais « planté » (pendant ce délai) */
+const PAUSE_GRACE_MS = 3 * 60_000;
+/** deux tâches se ressemblent (même lot, mêmes mots) : la seconde reprend la première */
+export function sameTask(a: string, b: string): boolean {
+  const norm = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 1);
+  const x = norm(a), y = norm(b);
+  if (!x.length || !y.length) return false;
+  if (x.join(' ') === y.join(' ')) return true;
+  const lot = (w: string[]) => w.join(' ').match(/\blot ([a-z0-9]+)/)?.[1];
+  if (lot(x) && lot(x) === lot(y)) return true;
+  const inter = x.filter((w) => y.includes(w)).length;
+  return inter / new Set([...x, ...y]).size >= 0.5;
+}
 /** au-delà, un fichier n'est pas gardé en version (vidéos, gros exports) */
 const MAX_VERSION_SIZE = 5_000_000;
 const MAX_VERSIONS = 30;
@@ -123,7 +156,7 @@ interface State {
   replies?: Reply[];
 }
 /** Une permission demandée par le bureau (hook) : on attend la réponse de ton patron. */
-interface HookAsk { cur: Current; who: string; asks: Ask[]; resolve: (r: 'once' | 'request' | 'no') => void; timer: NodeJS.Timeout }
+interface HookAsk { cur: Current; who: string; asks: Ask[]; resolve: (r: 'once' | 'request' | 'no') => void; timer: NodeJS.Timeout; at?: number; detail?: string }
 /** au-delà, une permission sans réponse est refusée (le hook attend au plus 30 min) */
 const ASK_WAIT_MS = 28 * 60 * 1000;
 
@@ -136,6 +169,8 @@ interface Live {
   resumed: boolean;
   /** le dernier message vient de ton patron (et non d'une reprise automatique) */
   byUser: boolean;
+  /** une séance neuve (repartie de etat.md) : l'alerte des 80 000 jetons ne compte qu'après son premier tour */
+  fresh?: boolean;
 }
 
 interface Current {
@@ -176,6 +211,24 @@ interface Current {
   notices: string[];
   /** « Reprendre quand même » : le prochain message reprend la séance sans nouvel avertissement */
   resumeOk?: boolean;
+  /** le bureau a déjà demandé à Max d'écrire etat.md (contexte au-delà de 80 000 jetons) dans cette séance */
+  renewAsked?: boolean;
+  /** combien de fois Max est reparti à neuf dans cette demande */
+  renewals?: number;
+  /** les outils en cours (vus commencer, pas encore finir) : qui, quoi, depuis quand */
+  openActs: Map<string, { who: string; tool: string; detail: string; at: number }>;
+  /** l'étape de la demande lue dans le carnet (pour voir Max passer à la suivante) */
+  step?: string;
+  /** le début de la dernière pause café de cette demande (ms) */
+  pausedAt?: number;
+  /** les services du projet trouvés injoignables à la dernière vérification (texte du bandeau), ou null */
+  servicesDown?: string | null;
+  /** la marque des processus de la séance (variable BUREAU_SEANCE), pour le ménage */
+  seance: string;
+  /** pourquoi chaque agent est noté « bloqué » (pour ne le dire qu'une fois par raison) */
+  blocks: Map<string, { cause: string; text: string; detail?: string }>;
+  /** les agents partis sans finir (planté, pause, interruption), pas encore repris par un autre */
+  unfinished: Map<string, { role: Role; task: string; name: string }>;
 }
 
 /** Un message gardé le temps que tu choisisses : reprendre une longue séance, ou repartir d'un résumé. */
@@ -185,7 +238,7 @@ function newCurrent(mission: MissionInfo, extra: Partial<Current> = {}): Current
   return {
     mission, log: [], live: null, names: new Set(), watcher: null, fileTimers: new Map(), idleTimer: null,
     busySince: null, stopAsked: false, lastChefText: '', slots: new Map(), waiters: [], models: new Map(),
-    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], ...extra,
+    states: new Map(), relaunched: new Set(), permKeys: new Set(), notices: [], openActs: new Map(), unfinished: new Map(), blocks: new Map(), seance: `${mission.id}-${randomBytes(4).toString('hex')}`, ...extra,
   };
 }
 
@@ -234,6 +287,17 @@ export class Bureau {
   hookUrl = '';
   /** les permissions demandées par le bureau, en attente de ta réponse */
   private hookAsks = new Map<string, HookAsk>();
+  /** une seule commande longue à la fois par dépôt (tests, build, Playwright, installation) : qui la tient */
+  private runLocks = new Map<string, { id: string; who: string; name: string; kind: string; since: number; mission: string }>();
+  /** BUREAU_PROC_DIR : un faux /proc pour les tests du ménage */
+  procDir = process.env.BUREAU_PROC_DIR ?? '/proc';
+  /** la pause mémoire en cours (au-dessus du seuil réglé), ou null */
+  memPause: { since: number; pct: number } | null = null;
+  /** la dernière mesure de la mémoire (%) ; BUREAU_MEM_FILE : un faux /proc/meminfo pour les tests */
+  memPct: number | null = null;
+  memFile = process.env.BUREAU_MEM_FILE ?? '/proc/meminfo';
+  /** les services injoignables du projet de la demande (« Redis injoignable sur 127.0.0.1:6379 »…), ou null */
+  private servicesDown(cur: Current): string | null { return cur.servicesDown ?? null; }
   /** les modèles dont le quota est plein, jusqu'à quand (ms) */
   private limits = new Map<ModelId, number>();
   /** l'historique des agents, sur le disque */
@@ -276,9 +340,14 @@ export class Bureau {
     for (const m of this.state.missions) if (m.status === 'working') m.status = 'stopped';
     await this.history.init(this.settings.follow.keepMonths, this.state.missions, this.recDir).catch((e) => console.error('  ⚠  Historique des agents :', e instanceof Error ? e.message : e));
     await this.markInterrupted().catch(() => {});
+    await this.recountUsage().catch(() => {});
     await this.restore();
     this.startProbing();
     setInterval(() => this.watchdog(), 30_000).unref();
+    this.memTick();
+    setInterval(() => this.memTick(), 15_000).unref();
+    // au démarrage du bureau : les services de chaque projet
+    for (const p of this.projects) if (p.services?.length) void this.checkServices(p).catch(() => {});
   }
 
   /**
@@ -290,8 +359,36 @@ export class Bureau {
     const at = Date.now();
     for (const { missionId, id } of stale) {
       const ev: OfficeEvent = { k: 'state', who: id, state: 'interrupted', reason: 'interrompu (bureau redémarré)' };
-      await appendFile(path.join(this.recDir, `${missionId}.jsonl`), JSON.stringify({ at, ev }) + '\n').catch(() => {});
+      // un agent interrompu quitte son poste (sinon, à la réouverture, il reste assis comme s'il travaillait)
+      const leave: OfficeEvent = { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, end: 'interrupted' };
+      const lines = [JSON.stringify({ at, ev }), ...(id === 'chef' ? [] : [JSON.stringify({ at, ev: leave })])].join('\n');
+      await appendFile(path.join(this.recDir, `${missionId}.jsonl`), lines + '\n').catch(() => {});
     }
+  }
+
+  /**
+   * La consommation d'une demande arrêtée ou plantée (bureau coupé avant la sauvegarde) : refaite à partir de son
+   * enregistrement, échange par échange. Une seule fois par demande (ensuite, elle est gardée au fil de l'eau).
+   */
+  private async recountUsage() {
+    let changed = false;
+    for (const m of this.state.missions) {
+      if (m.status === 'working' || (m.usage && Object.keys(m.usage.byModel).length)) continue;
+      const raw = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
+      const u = emptyUsage();
+      const names = new Map<string, string>([['chef', 'Max']]);
+      for (const line of raw.split('\n')) {
+        if (!line.includes('"usage"') && !line.includes('"hire"')) continue;
+        try {
+          const ev = (JSON.parse(line) as Logged).ev;
+          if (ev.k === 'hire') names.set(ev.id, ev.name);
+          else if (ev.k === 'usage') addUsage(u, ev, names.get(ev.who) ?? 'Un agent');
+        } catch { /* ligne abîmée */ }
+      }
+      m.usage = u;
+      changed = true;
+    }
+    if (changed) this.save();
   }
 
   claudeInfo(): ClaudeInfo {
@@ -315,9 +412,102 @@ export class Bureau {
     return {
       t: 'hello', claude: this.claudeInfo(), dir: this.dir, settings: this.settings, quota: this.quota,
       missions: this.missions(), current: c ? { mission: c.mission, log: c.log } : null, pause: this.pauseInfo(), projects: this.projects,
-      refresh: this.refreshInfo(),
+      refresh: this.refreshInfo(), memory: this.memInfo(), services: this.servicesInfo(),
     };
   }
+
+  memInfo(): MemInfo {
+    return { pct: this.memPct, cap: this.settings.guard.memory ?? 85, paused: !!this.memPause, ...(this.memPause ? { since: this.memPause.since } : {}) };
+  }
+
+  /**
+   * Toutes les 15 s : la mémoire de l'ordinateur. Au-dessus du seuil : « Pause mémoire » (le hook fait patienter les
+   * commandes et les nouveaux agents ; rien n'est coupé), alerte avec les 5 processus les plus gourmands ; reprise sous 70 %.
+   */
+  memTick() {
+    const pct = memUsed(this.memFile);
+    const before = this.memPct;
+    this.memPct = pct;
+    const step = memStep(pct, !!this.memPause, this.settings.guard.memory ?? 85);
+    const cur = this.current;
+    if (step === 'pause') {
+      this.memPause = { since: Date.now(), pct: pct! };
+      const top = topProcs(5, this.procDir).map((p) => `${p.name} (${p.mb.toLocaleString('fr-FR')} Mo)`).join(', ');
+      const msg = `Pause mémoire : l’ordinateur utilise ${Math.round(pct!)} % de sa mémoire (seuil ${this.settings.guard.memory ?? 85} %). L’équipe attend que ça redescende sous 70 % : aucune commande ni nouvel agent d’ici là.${top ? ` Les plus gourmands : ${top}.` : ''}`;
+      this.notify('pause', `🧠 ${msg}`);
+      if (cur && cur.mission.status === 'working') {
+        this.record(cur, { k: 'note', who: 'chef', text: msg, level: 'warn' });
+        this.record(cur, { k: 'state', who: 'chef', state: 'pause', reason: 'Pause mémoire' });
+      }
+    } else if (step === 'resume') {
+      this.memPause = null;
+      this.notify('pause', `Fin de la pause mémoire (${Math.round(pct!)} %) : l’équipe reprend.`);
+      if (cur && cur.mission.status === 'working') {
+        this.record(cur, { k: 'note', who: 'chef', text: `Fin de la pause mémoire (${Math.round(pct!)} %) : l’équipe reprend.`, level: 'info' });
+        this.record(cur, { k: 'state', who: 'chef', state: 'working', reason: 'Fin de la pause mémoire' });
+      }
+    }
+    if (step || before === null || pct === null || Math.abs((before ?? 0) - pct) >= 1) this.broadcast({ t: 'memory', memory: this.memInfo() });
+  }
+
+  /** Pendant une pause mémoire, une commande ou un nouvel agent attend (au plus 25 min) que la mémoire redescende. */
+  private async memWait(cur: Current, who: string, what: string) {
+    if (!this.memPause) return;
+    const name = who === 'chef' ? 'Max' : this.hireOf(cur, who)?.name ?? 'Un agent';
+    this.record(cur, { k: 'note', who, text: `${name} patiente (pause mémoire) avant ${what}.`, level: 'info' });
+    const t0 = Date.now();
+    while (this.memPause && Date.now() - t0 < 25 * 60_000 && this.current === cur && cur.mission.status === 'working') {
+      await new Promise((r) => setTimeout(r, this.memWaitStepMs));
+    }
+  }
+  memWaitStepMs = 5000;
+  /** les services injoignables, par projet ; ce qu'il faut relancer quand ils répondent à nouveau */
+  private svcDown = new Map<string, string[]>();
+  private afterServices: { projectId: string; run: () => Promise<unknown> } | null = null;
+  serviceTimeoutMs = 3000;
+
+  /** Vérifie les services d'un projet, prévient le navigateur (bandeau), et note l'état dans la demande en cours. */
+  async checkServices(proj: ProjectInfo): Promise<string[]> {
+    const down = proj.services?.length ? await downServices(proj.services, this.serviceTimeoutMs) : [];
+    const before = this.svcDown.get(proj.id) ?? [];
+    if (down.length) this.svcDown.set(proj.id, down); else this.svcDown.delete(proj.id);
+    if (down.length || before.length) this.broadcast({ t: 'services', projectId: proj.id, name: proj.name, down, canRestart: !!proj.restartCmd });
+    const cur = this.current;
+    if (cur && cur.mission.projectId === proj.id) cur.servicesDown = down.length ? down.join(' · ') : null;
+    return down;
+  }
+
+  servicesInfo(): { projectId: string; name: string; down: string[]; canRestart: boolean }[] {
+    return [...this.svcDown.entries()].map(([id, down]) => { const p = this.project(id); return { projectId: id, name: p?.name ?? '', down, canRestart: !!p?.restartCmd }; });
+  }
+
+  /**
+   * « Relancer les services » : la commande de relance du projet (le clic vaut permission), une nouvelle vérification,
+   * puis ce qui attendait les services repart (demande lancée ou reprise, ou Max prévenu).
+   */
+  async restartServices(projectId: string): Promise<string> {
+    const proj = this.project(projectId);
+    if (!proj) throw new Error('Ce projet n’existe plus.');
+    if (!proj.restartCmd) throw new Error('Aucune commande de relance dans la fiche du projet.');
+    this.broadcast({ t: 'services', projectId, name: proj.name, down: this.svcDown.get(projectId) ?? [], canRestart: true, restarting: true });
+    const r = await runCheck(proj.restartCmd, proj.path, 5 * 60_000, 3 * 60_000);
+    const down = await this.checkServices(proj);
+    const cur = this.current;
+    if (down.length) {
+      this.broadcast({ t: 'services', projectId, name: proj.name, down, canRestart: true });
+      return `Toujours injoignable après la relance${r.ok ? '' : ` (la commande a échoué${r.reason ? ` : ${r.reason}` : ''})`} : ${down.join(', ')}.`;
+    }
+    if (cur && cur.mission.projectId === projectId) {
+      this.record(cur, { k: 'note', who: 'chef', text: 'Services relancés : tout répond.', level: 'info' });
+      if (cur.mission.status === 'working' && cur.live?.proc.alive) cur.live.proc.send('[Message du bureau] Les services du projet (base, cache) répondent à nouveau : tu peux reprendre les tests et les agents.');
+    }
+    const next = this.afterServices?.projectId === projectId ? this.afterServices : null;
+    this.afterServices = null;
+    if (next) await next.run().catch((e) => this.broadcast({ t: 'toast', kind: 'error', text: e instanceof Error ? e.message : String(e) }));
+    return next ? 'Services relancés : tout répond, l’équipe reprend.' : 'Services relancés : tout répond.';
+  }
+  /** une vérification avant merge sans aucune sortie pendant ce délai est arrêtée */
+  checkSilentMs = 5 * 60_000;
 
   /** La part de la semaine utilisée (0-1) : 0 si elle s'est déjà rechargée, undefined si inconnue. */
   private weekUsed(): number | undefined {
@@ -356,6 +546,7 @@ export class Bureau {
   /** La pause café : on note où reprendre, on arrête l'équipe, et la reprise se fera toute seule (même après un redémarrage). */
   private startPause(cur: Current, resumeAt: number, message: string) {
     if (this.state.pause?.missionId === cur.mission.id && cur.mission.status !== 'working') return;
+    cur.pausedAt = Date.now();
     this.record(cur, { k: 'error', message });
     this.record(cur, { k: 'state', who: 'chef', state: 'pause', reason: message });
     this.state.pause = { missionId: cur.mission.id, resumeAt, text: PAUSE_RESUME_TEXT };
@@ -535,7 +726,13 @@ export class Bureau {
     const file = this.sessionFile(m.sessionId);
     const usage = file ? await sessionUsage(file) : null;
     if (usage && usage.tokens > (m.contextTokens ?? 0)) m.contextTokens = usage.tokens;
-    const cur = newCurrent(m, { log, names, lastChefText: m.final ?? '', quotaBase: this.weekUsed(), brief });
+    const step = proj && brief ? parseBacklog(await readFile(this.carnetFile(proj).abs, 'utf8').catch(() => ''))?.find((r) => r.id === requestId)?.step : undefined;
+    const cur = newCurrent(m, { log, names, lastChefText: m.final ?? '', quotaBase: this.weekUsed(), brief, ...(step ? { step } : {}) });
+    // les agents partis sans finir (pause café, plantage, interruption) : un nouvel agent sur la même tâche les « reprend »
+    for (const { ev } of log) {
+      if (ev.k === 'leave' && !ev.ok) { const h = this.hireOf(cur, ev.who); if (h) cur.unfinished.set(ev.who, { role: normRole(h.role), task: h.task, name: h.name }); }
+      if (ev.k === 'replaced') cur.unfinished.delete(ev.who);
+    }
     this.current = cur;
     this.watch(cur);
     this.broadcast({ t: 'mission', mission: m });
@@ -559,6 +756,8 @@ export class Bureau {
    * (fichier de la séance, sinon ce que le bureau a noté), l'âge du cache de la dernière activité.
    */
   async resumeCost(m: MissionInfo): Promise<number> {
+    // Max repartira de etat.md, dans une séance neuve : la reprise ne coûte rien de plus
+    if (hasEtat(m) && ((m.contextTokens ?? 0) > (this.settings.freshAt ?? DEFAULT_FRESH) || !this.sessionResumable(m.sessionId))) return 0;
     const file = this.sessionFile(m.sessionId);
     const u = file ? await sessionUsage(file) : null;
     const tokens = Math.max(u?.tokens ?? 0, m.contextTokens ?? 0);
@@ -590,7 +789,7 @@ export class Bureau {
       return true;
     }
     if (this.current?.mission.status === 'working') throw new Error('L’équipe est déjà sur une demande : attends qu’elle la rende, ou arrête-la.');
-    if (!this.sessionResumable(m.sessionId)) {
+    if (!this.sessionResumable(m.sessionId) && !hasEtat(m)) {
       this.broadcast({ t: 'resume_failed', missionId: m.id, title: m.title, reason: m.sessionId ? 'Claude Code a effacé cette séance (trop ancienne ou introuvable).' : 'Cette mission n’a pas de séance enregistrée.' });
       return false;
     }
@@ -598,6 +797,14 @@ export class Bureau {
     if (opts.check && !opts.force) {
       const tokens = await this.resumeCost(m);
       if (tokens) { this.warnResume(m, tokens, '', 'ui'); return false; }
+    }
+    const rp = m.projectId ? this.project(m.projectId) : null;
+    if (rp?.services?.length) {
+      const down = await this.checkServices(rp);
+      if (down.length) {
+        this.afterServices = { projectId: rp.id, run: () => this.resume(missionId, opts) };
+        throw new Error(`${down.join(', ')} : la reprise attend. ${rp.restartCmd ? 'Clique « Relancer les services » dans le bandeau rouge.' : 'Relance-les, puis réessaie.'}`);
+      }
     }
     await this.reopen(missionId);
     if (opts.force && this.current) this.current.resumeOk = true;
@@ -609,12 +816,13 @@ export class Bureau {
    * Ta réponse à l'avertissement : « Reprendre quand même » (la séance reprend, avec le message gardé), ou
    * « Nouvelle demande avec un résumé » (par défaut) : Max écrit un résumé de 30 lignes et la nouvelle demande part de là.
    */
-  async resumeChoice(choice: 'summary' | 'force', missionId?: string): Promise<string> {
+  async resumeChoice(choice: 'summary' | 'force', missionId?: string, edited?: string): Promise<string> {
     const p = this.pendingResume?.missionId === missionId || !missionId ? this.pendingResume : null;
     this.pendingResume = null;
     const m = this.mission(p?.missionId ?? missionId ?? '');
     if (!m) return 'Il n’y a plus rien à reprendre.';
-    const text = p?.text ?? '';
+    // le texte relu (et peut-être modifié) dans la fenêtre passe avant celui gardé
+    const text = edited !== undefined ? edited.trim() : p?.text ?? '';
     if (choice === 'force') {
       if (!(await this.resume(m.id, { force: true }))) return `Je ne peux plus reprendre « ${m.title} » (séance effacée).`;
       if (text) this.say(text, { force: true });
@@ -638,13 +846,24 @@ export class Bureau {
     const raw = await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
     const out: string[] = [`# Ancienne séance : ${m.title}`, '', `Demande d’origine : ${m.prompt.replace(/\s+/g, ' ').slice(0, 1500)}`, ''];
     const flat = (t: string, n: number) => t.replace(/\s+/g, ' ').trim().slice(0, n);
+    // les échanges viennent de conversation.jsonl (en entier, avec le canal), l'équipe de l'enregistrement
+    const conv = await this.conversation(m.id).catch(() => ({ lines: [] as ConvLine[] }));
+    if (conv.lines.length) {
+      out.push('## Les échanges', '');
+      for (const l of conv.lines) {
+        if (l.kind === 'session') { out.push(`--- Nouvelle séance de Max (${new Date(l.at).toLocaleString('fr-FR')}) ---`); continue; }
+        const who = l.who === 'toi' ? 'Ton patron' : l.who === 'max' ? 'Max' : 'Le bureau';
+        out.push(`- ${who}${l.via === 'telegram' ? ' (par Telegram)' : ''} : ${l.text.trim()}`);
+      }
+      out.push('', '## L’équipe', '');
+    }
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       let l: Logged;
       try { l = JSON.parse(line) as Logged; } catch { continue; }
       const ev = l.ev;
-      if (ev.k === 'start') out.push(`- Ton patron : ${flat(ev.text, 600)}`);
-      else if (ev.k === 'say' && ev.who === 'chef') out.push(`- Max : ${flat(ev.text, 500)}`);
+      if (!conv.lines.length && ev.k === 'start') out.push(`- Ton patron : ${flat(ev.text, 600)}`);
+      else if (!conv.lines.length && ev.k === 'say' && ev.who === 'chef') out.push(`- Max : ${flat(ev.text, 500)}`);
       else if (ev.k === 'hire') out.push(`- Agent ${ev.name} (${ev.type}) : ${flat(ev.task, 80)}`);
       else if (ev.k === 'report') out.push(`  Rapport : ${flat(ev.text, 400)}`);
       else if (ev.k === 'end') out.push(`- Fin (${ev.ok ? 'terminée' : 'arrêtée'}).`);
@@ -731,10 +950,13 @@ export class Bureau {
   private mission(id: string) { return this.state.missions.find((m) => m.id === id) ?? null; }
 
   // ── Une nouvelle mission ──
-  async start(prompt: string, opts: { bypass?: boolean; projectId?: string; contextFrom?: string; requestId?: string; digest?: string; title?: string } = {}) {
+  async start(prompt: string, opts: { bypass?: boolean; projectId?: string; contextFrom?: string; requestId?: string; digest?: string; title?: string; images?: ImageIn[]; via?: 'bureau' | 'telegram' } = {}) {
     const text = prompt.trim();
     const bypass = opts.bypass === true && this.settings.guard.allowBypass;
     if (!text) throw new Error('Dis à Max ce que tu veux.');
+    // les images jointes : vérifiées avant de créer la demande
+    const att = this.settings.attachments ?? { perMessage: 5, perRequest: 30 };
+    const imgs = opts.images?.length ? checkImages(opts.images, att.perMessage, att.perRequest, 0) : [];
     if (!this.claude) throw new Error('Claude Code n’est pas installé sur cet ordinateur.');
     // « Nouvelle demande avec le contexte » : même projet que la demande d'origine
     const from = opts.contextFrom ? this.mission(opts.contextFrom) : null;
@@ -750,6 +972,14 @@ export class Bureau {
     if (this.current?.mission.status === 'working') throw new Error('L’équipe est déjà sur une mission. Attends qu’elle la rende, ou arrête-la.');
     const blocked = bypass ? null : this.limitReason();
     if (blocked) throw new Error(blocked.message);
+    // les services du projet (base, cache) : s'ils ne répondent pas, ni agent ni test
+    if (proj?.services?.length) {
+      const down = await this.checkServices(proj);
+      if (down.length) {
+        this.afterServices = { projectId: proj.id, run: () => this.start(prompt, opts) };
+        throw new Error(`${down.join(', ')} : la demande attend. ${proj.restartCmd ? 'Clique « Relancer les services » dans le bandeau rouge.' : 'Relance-les, puis réessaie.'}`);
+      }
+    }
     if (this.current) this.close();
 
     const now = new Date();
@@ -778,7 +1008,7 @@ export class Bureau {
     this.state.missions.push(mission);
     if (this.state.missions.length > MAX_MISSIONS) this.state.missions.splice(0, this.state.missions.length - MAX_MISSIONS);
     this.save();
-    const cur = newCurrent(mission, { busySince: Date.now(), quotaBase: this.weekUsed(), brief });
+    const cur = newCurrent(mission, { busySince: Date.now(), quotaBase: this.weekUsed(), brief, ...(brief ? { step: 'Questions' } : {}) });
     this.current = cur;
     if (proj) this.locks.acquire(proj.id, mission.id);
     this.watch(cur);
@@ -789,7 +1019,28 @@ export class Bureau {
     }
     const mapHint = brief?.diffSince ? ' (Étape 0 : la carte du projet date d’un ancien commit, mets-la à jour à partir du diff de tes consignes.)' : brief && !brief.map ? ' (Étape 0 : il n’y a pas encore de carte du projet.)' : '';
     const context = from ? `${contextOf(from, folder)}\n\n` : '';
-    this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}` : `${context}${text}`);
+    const saved = await saveImages(folder, imgs, opts.via ?? 'bureau');
+    const note = imagesNote(saved);
+    this.say(brief ? `[Demande ${brief.requestId}]${mapHint} ${context}${text}${note}` : `${context}${text}${note}`, { convText: text, images: saved.map((x) => x.path), ...(opts.via === 'telegram' ? { via: 'telegram' as const } : {}) });
+  }
+
+  /** Des photos envoyées par Telegram : jointes à la demande en cours (ou à la dernière qui a posé une question). */
+  async photosFromTelegram(caption: string, images: ImageIn[]): Promise<string> {
+    if (!this.current) return 'Aucune demande en cours : écris d’abord /demande <projet> <texte>, puis renvoie la photo.';
+    const n = images.length;
+    const r = await this.sayWithImages(caption ? `${caption} (message envoyé par Telegram)` : '', images, 'telegram');
+    return typeof r === 'string' ? r : `${n > 1 ? `${n} images reçues` : 'Image reçue'}, transmise${n > 1 ? 's' : ''} à Max ✅`;
+  }
+
+  /** Un message avec des images jointes : elles sont rangées dans la demande, et Max reçoit leur liste. */
+  async sayWithImages(text: string, images: ImageIn[], via: 'ui' | 'telegram' = 'ui'): Promise<string | void> {
+    const cur = this.current;
+    if (!cur) throw new Error('Lance d’abord une mission.');
+    const att = this.settings.attachments ?? { perMessage: 5, perRequest: 30 };
+    const imgs = checkImages(images, att.perMessage, att.perRequest, countAttached(cur.mission.folder));
+    const saved = await saveImages(cur.mission.folder, imgs, via === 'telegram' ? 'telegram' : 'bureau');
+    const clean = text.trim() || (saved.length > 1 ? 'Voici des images.' : 'Voici une image.');
+    return this.say(clean + imagesNote(saved), { via, convText: clean, images: saved.map((x) => x.path) });
   }
 
   /**
@@ -797,7 +1048,7 @@ export class Bureau {
    * Une longue séance à reprendre (mission finie) : le message est gardé et le bureau demande d'abord ; on renvoie alors
    * la phrase de l'avertissement (pour Telegram).
    */
-  say(text: string, opts: { auto?: boolean; force?: boolean; via?: 'ui' | 'telegram' } = {}): string | void {
+  say(text: string, opts: { auto?: boolean; force?: boolean; via?: 'ui' | 'telegram'; convText?: string; from?: 'bureau'; images?: string[] } = {}): string | void {
     const cur = this.current;
     if (!cur) throw new Error('Lance d’abord une mission.');
     const clean = text.trim();
@@ -813,8 +1064,11 @@ export class Bureau {
       this.record(cur, { k: 'error', message: `${blocked.message} Je garde ton message et je le lui transmettrai à la reprise.` });
       return;
     }
-    // reprendre une longue séance (ou une séance dont le cache a expiré) : on demande d'abord
-    if (!opts.auto && !opts.force && !cur.resumeOk && cur.mission.status !== 'working' && cur.mission.sessionId) {
+    // Max repart de etat.md (une séance neuve, toujours petite) : rien à demander. Sinon, reprendre une longue séance
+    // (ou une séance dont le cache a expiré) : on demande d'abord
+    // une séance neuve seulement si le contexte de Max dépasse le seuil réglé (ou si l'ancienne séance n'existe plus)
+    const renewing = cur.mission.status !== 'working' && hasEtat(cur.mission) && (this.freshNeeded(cur) || !this.sessionResumable(cur.mission.sessionId));
+    if (!renewing && !opts.auto && !opts.force && !cur.resumeOk && cur.mission.status !== 'working' && cur.mission.sessionId) {
       const m = cur.mission;
       // la taille vient du dernier échange (notée à chaque tour, et relue dans la séance à la réouverture)
       const f = this.sessionFile(m.sessionId);
@@ -834,11 +1088,7 @@ export class Bureau {
         this.record(cur, { k: 'note', who: 'chef', text: `Branche ${cur.mission.branch} recréée depuis ${proj?.base ?? 'la base'}.`, level: 'info' });
       } catch { this.record(cur, { k: 'note', who: 'chef', text: `Je n’ai pas pu recréer la branche ${cur.mission.branch} : Max la recréera.`, level: 'warn' }); }
     }
-    let l = cur.live;
-    if (!l || !l.proc.alive) l = this.spawn(cur);
     if (cur.idleTimer) { clearTimeout(cur.idleTimer); cur.idleTimer = null; }
-    l.lastText = clean;
-    l.byUser = !opts.auto;
     cur.stopAsked = false;
     // le budget de la demande était atteint et Max a demandé : ta réponse lui rouvre un budget
     if (cur.budgetAsked) { cur.budgetAsked = false; cur.quotaBase = this.weekUsed(); }
@@ -849,9 +1099,127 @@ export class Bureau {
       this.broadcast({ t: 'mission', mission: cur.mission });
     }
     this.record(cur, { k: 'start', text: clean });
+    this.conv(cur, { at: Date.now(), who: opts.auto || opts.from === 'bureau' ? 'bureau' : 'toi', via: opts.via === 'telegram' ? 'telegram' : 'bureau', text: opts.convText ?? clean, ...(opts.images?.length ? { images: opts.images } : {}) });
     // les messages du bureau gardés pour Max (l'accès du projet a changé…)
     const notes = cur.notices.splice(0);
-    l.proc.send(notes.length ? `${notes.map((n) => `[Message du bureau] ${n}`).join('\n')}\n\n${clean}` : clean);
+    const body = notes.length ? `${notes.map((n) => `[Message du bureau] ${n}`).join('\n')}\n\n${clean}` : clean;
+    // la réponse de ton patron, une validation, une reprise (bouton, Telegram, pause café) : Max repart de etat.md
+    if (renewing) { this.renew(cur, opts.auto ? 'reprise' : 'nouveau message de ton patron', body, !opts.auto); return; }
+    let l = cur.live;
+    if (!l || !l.proc.alive) l = this.spawn(cur);
+    l.lastText = clean;
+    l.byUser = !opts.auto;
+    l.proc.send(body);
+  }
+
+  /**
+   * Max repart à neuf : sa séance est fermée, une séance neuve s'ouvre, qui ne reçoit que ses consignes (le règlement,
+   * la carte), etat.md et ce qui suit. Pour ton patron, rien ne change : même demande, même fil, même robot.
+   */
+  private renew(cur: Current, why: string, text?: string, byUser = false) {
+    const old = cur.live;
+    if (old) { old.stopping = true; cur.live = null; old.proc.stop(); }
+    cur.renewAsked = false;
+    cur.renewals = (cur.renewals ?? 0) + 1;
+    const l = this.spawn(cur, { fresh: true });
+    l.fresh = true;
+    const msg = this.freshMessage(cur, why, text);
+    l.lastText = msg;
+    l.byUser = byUser;
+    this.record(cur, { k: 'note', who: 'chef', text: `Max repart à neuf (${why}) : nouvelle séance, à partir de etat.md.`, level: 'info' });
+    this.conv(cur, { at: Date.now(), who: 'bureau', via: 'bureau', text: `Nouvelle séance (${why})`, kind: 'session' });
+    l.proc.send(msg);
+  }
+
+  /**
+   * Max a changé l'étape de la demande dans le carnet : fin d'étape. Le bureau lui demande etat.md et un tour fini,
+   * puis le relance dans une séance neuve (même règle que le seuil des 80 000 jetons, une fois par séance).
+   */
+  /** La taille du contexte de Max au dernier échange (séance en cours, sinon celle notée sur la demande). */
+  private chefContext(cur: Current): number {
+    return (cur.live?.proc.alive ? cur.live.norm.contextTokens : 0) || cur.mission.contextTokens || 0;
+  }
+
+  /** En fin d'étape ou après une validation : une séance neuve seulement si le contexte de Max dépasse le seuil réglé. */
+  private freshNeeded(cur: Current): boolean {
+    return this.chefContext(cur) > (this.settings.freshAt ?? DEFAULT_FRESH);
+  }
+
+  private async stepCheck(cur: Current) {
+    const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
+    if (!proj || !cur.brief) return;
+    const raw = await readFile(this.carnetFile(proj).abs, 'utf8').catch(() => '');
+    const step = parseBacklog(raw)?.find((r) => r.id === cur.brief!.requestId)?.step ?? '';
+    const before = cur.step;
+    cur.step = step;
+    const l = cur.live;
+    if (!FRESH || !before || !step || step === before || cur.renewAsked || !l?.proc.alive || cur.mission.status !== 'working') return;
+    // contexte encore petit : Max écrit etat.md et garde sa séance (moins cher que de tout réécrire dans le cache)
+    if (!this.freshNeeded(cur)) {
+      this.record(cur, { k: 'note', who: 'chef', text: `Étape suivante (${before} → ${step}) : Max met etat.md à jour et garde sa séance (contexte de ${kTokens(this.chefContext(cur))} jetons).`, level: 'info' });
+      l.proc.send(`[Message du bureau] Tu passes de l’étape « ${before} » à « ${step} ». Mets etat.md à jour, puis continue dans cette séance.`);
+      return;
+    }
+    cur.renewAsked = true;
+    this.record(cur, { k: 'note', who: 'chef', text: `Étape suivante (${before} → ${step}) : Max écrit etat.md, puis repart dans une séance neuve.`, level: 'info' });
+    l.proc.send(`[Message du bureau] Tu passes de l’étape « ${before} » à « ${step} ». Finis l’action en cours (attends les rapports des agents déjà lancés), écris etat.md, puis termine ton tour par la ligne seule [Étape terminée] : tu repartiras dans une séance neuve.`);
+  }
+
+  /** Une ligne de conversation.jsonl (dans l'ordre : une file d'écriture). */
+  private convChain: Promise<void> = Promise.resolve();
+  private conv(cur: Current, line: ConvLine) {
+    const file = path.join(cur.mission.folder, 'conversation.jsonl');
+    this.convChain = this.convChain.then(() => appendFile(file, JSON.stringify(line) + '\n')).catch(() => {});
+  }
+
+  /**
+   * La conversation d'une demande : conversation.jsonl ; pour une demande plus ancienne, reconstruite à partir de son
+   * enregistrement (tes messages et ceux de Max) ; sinon, « Historique disponible à partir du … ».
+   */
+  async conversation(missionId: string): Promise<{ lines: ConvLine[]; since?: number; rebuilt?: boolean }> {
+    const m = this.mission(missionId);
+    if (!m) throw new Error('Mission introuvable.');
+    await this.convChain;
+    const parse = (raw: string) => raw.split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l) as ConvLine]; } catch { return []; } });
+    const own = parse(await readFile(path.join(m.folder, 'conversation.jsonl'), 'utf8').catch(() => ''));
+    const first = own[0]?.at;
+    // conversation.jsonl couvre la demande depuis son début : inutile de relire l'enregistrement (gros fichier)
+    const covered = first !== undefined && m.createdAt !== undefined && first - m.createdAt < 60_000;
+    const rec = covered ? '' : await readFile(path.join(this.recDir, `${m.id}.jsonl`), 'utf8').catch(() => '');
+    // ce qui précède conversation.jsonl, retrouvé dans l'enregistrement de la demande (les textes de Max y sont entiers)
+    const before: ConvLine[] = [];
+    for (const line of rec.split('\n')) {
+      if (!line.includes('"start"') && !line.includes('"say"')) continue;
+      try {
+        const { at, ev } = JSON.parse(line) as Logged;
+        if (first && at >= first - 500) break;
+        if (ev.k === 'start') {
+          const auto = /^(La pause café est finie|\[Message du bureau\]|.+ a planté sur « )/.test(ev.text);
+          before.push({ at, who: auto ? 'bureau' : 'toi', via: /\(réponse envoyée par Telegram\)/.test(ev.text) ? 'telegram' : 'bureau', text: ev.text.replace(/^\[Demande D-\d+\][^\n]*?\s(?=\S)/, '') });
+        } else if (ev.k === 'say' && ev.who === 'chef' && ev.text.trim()) before.push({ at, who: 'max', via: 'bureau', text: ev.text });
+      } catch { /* ligne abîmée */ }
+    }
+    const lines = [...before, ...own];
+    if (!lines.length) return { lines, since: m.createdAt ?? Date.now() };
+    const since = !before.length && first && m.createdAt && first - m.createdAt > 60_000 ? first : undefined;
+    return { lines, ...(since ? { since } : {}), ...(before.length ? { rebuilt: true } : {}) };
+  }
+
+  /** Le premier message d'une séance neuve : la demande, etat.md, le dernier message de Max, puis la suite. */
+  private freshMessage(cur: Current, why: string, text?: string): string {
+    const m = cur.mission;
+    const etat = (() => { try { return readFileSync(etatFile(m), 'utf8').trim().slice(0, 6000); } catch { return ''; } })();
+    const last = cur.lastChefText.replace(STEP_MARK, '').trim();
+    const head = cur.brief ? `[Demande ${cur.brief.requestId}] ` : '';
+    return [
+      `${head}[Nouvelle séance] Le bureau t’a fait repartir à neuf (${why}) : tu ne te souviens que de ce qui suit.`,
+      `- La demande d’origine : « ${m.prompt.slice(0, 4000)} »`,
+      `- Ta mémoire, etat.md (dans le dossier de la demande) :\n<<<\n${etat || '(vide)'}\n>>>`,
+      ...(text && last ? [`- Ton dernier message à ton patron (texte complet) :\n<<<\n${last.slice(0, 8000)}\n>>>`] : []),
+      '- L’historique complet de tes échanges avec ton patron est dans conversation.jsonl (dossier de la demande) : cherches-y avec grep, ou lis-le avec offset et limit, seulement pour retrouver une question ou une réponse passée.',
+      '',
+      text ? `Message de ton patron : ${text}` : 'Passe à l’étape suivante du déroulé.',
+    ].join('\n');
   }
 
   private spawn(cur: Current, opts: { fresh?: boolean } = {}): Live {
@@ -866,7 +1234,8 @@ export class Bureau {
     const from = cur.mission.contextFrom ? this.mission(cur.mission.contextFrom) : null;
     // Serena (expérimental) : lancé sur le dossier du projet, seulement si la fiche du projet l'active
     const serenaDir = cur.brief?.serena ? this.project(cur.mission.projectId ?? '')?.path ?? null : null;
-    const addDirs = [...(cur.brief ? [cur.mission.folder, path.dirname(cur.brief.mapPath)] : []), ...(from && !cur.brief ? [from.folder] : [])];
+    // les fiches de compétences du pôle Communication : lisibles par l'équipe (le hook refuse toute écriture dedans)
+    const addDirs = [...(cur.brief ? [cur.mission.folder, path.dirname(cur.brief.mapPath)] : []), ...(from && !cur.brief ? [from.folder] : []), ...(existsSync(COMM_SKILLS_DIR) ? [COMM_SKILLS_DIR] : [])];
     // le Normalizer renvoie vers la mission courante ; « proc » est connu dès que la ligne suivante a tourné
     const norm: Normalizer = new Normalizer({
       emit: (ev) => { if (cur.live?.proc === proc) this.onEvent(cur, ev); },
@@ -883,7 +1252,7 @@ export class Bureau {
         model: chefModel, effort: s.team.chef.effort, autocompact: s.compactAt, resume, tools: SESSION_TOOLS, allowedTools: serenaDir ? [...ALWAYS_ALLOWED, ...SERENA_ALLOWED] : ALWAYS_ALLOWED,
         ...(serenaDir ? { mcpConfig: serenaMcpConfig(serenaDir, uvxBin()), disallowed: SERENA_DENIED } : {}),
         agents: agentsJson(s, limited, !!serenaDir), appendSystemPrompt: chefPrompt(readRules(this.dir), s, limited, cur.brief), useApiKey: process.env.BUREAU_USE_API_KEY === '1',
-        settings: this.hookSettings(), env: { BUREAU_HOOK_URL: this.hookUrl, BUREAU_HOOK_TOKEN: this.hookToken },
+        settings: this.hookSettings(), env: { BUREAU_HOOK_URL: this.hookUrl, BUREAU_HOOK_TOKEN: this.hookToken, BUREAU_SEANCE: cur.seance },
       },
       (m) => {
         if (cur.live?.proc !== proc) return; // un ancien processus qui parle encore
@@ -905,17 +1274,50 @@ export class Bureau {
 
   private onEvent(cur: Current, ev: OfficeEvent) {
     const m = cur.mission;
+    if (ev.k === 'say' && ev.who === 'chef' && STEP_MARK.test(ev.text)) {
+      const text = ev.text.replace(STEP_MARK, '').trimEnd();
+      if (!text) return;
+      ev = { ...ev, text };
+    }
     if (ev.k === 'init') {
       const sid = cur.live?.norm.sessionId;
       if (sid) m.sessionId = sid;
       m.model = ev.model;
     }
-    if (ev.k === 'say' && ev.who === 'chef') cur.lastChefText = ev.text;
+    if (ev.k === 'say' && ev.who === 'chef') {
+      cur.lastChefText = ev.text;
+      // le message entier de Max, jamais tronqué (le résumé et etat.md en partent)
+      if (ev.text.trim()) this.conv(cur, { at: Date.now(), who: 'max', via: 'bureau', text: ev.text });
+    }
+    // un agent qui s'arrête pendant une pause café (ou juste après) : mis en pause, pas planté
+    if (ev.k === 'leave' && !ev.ok && !ev.end && this.pausing(cur)) ev = { ...ev, end: this.memPause ? 'memory' : 'paused' };
     countStats(m.stats, ev);
+    if (ev.k === 'act') cur.openActs.set(ev.id, { who: ev.who, tool: ev.tool, detail: ev.detail, at: Date.now() });
+    if (ev.k === 'act_done') {
+      const a = cur.openActs.get(ev.id);
+      cur.openActs.delete(ev.id);
+      this.releaseRun((l) => l.id === ev.id);
+      // Max vient d'écrire le carnet : a-t-il changé d'étape ?
+      if (a && a.who === 'chef' && (a.tool === 'Write' || a.tool === 'Edit' || a.tool === 'MultiEdit') && cur.brief && path.basename(a.detail) === path.basename(cur.brief.backlog)) void this.stepCheck(cur);
+    }
     this.record(cur, ev);
+    // un agent rend son rapport ou s'en va : son verrou est libéré, et les processus orphelins de la séance sont arrêtés
+    if (ev.k === 'leave' || ev.k === 'report') {
+      this.releaseRun((l) => l.who === ev.who && l.mission === m.id);
+      this.sweep(cur, true);
+    }
+    // Max confie à nouveau la tâche d'un agent arrêté : l'ancien est « repris par » le nouveau
+    if (ev.k === 'hire') {
+      const role = normRole(ev.role);
+      const old = [...cur.unfinished.entries()].reverse().find(([, u]) => u.role === role && sameTask(u.task, ev.task));
+      if (old) { cur.unfinished.delete(old[0]); this.record(cur, { k: 'replaced', who: old[0], by: ev.id, byName: ev.name }); }
+    }
     if (ev.k === 'usage') this.onUsage(cur, ev);
     if (ev.k === 'leave') {
       this.releaseSlot(cur, ev.who);
+      // pendant une pause café (ou juste après un refus pour plafond) : « Pause café », jamais « Planté »
+      if (!ev.ok && (ev.end === 'paused' || ev.end === 'memory')) { cur.states.set(ev.who, 'pause'); return; }
+      if (!ev.ok && ev.end === 'interrupted') { cur.states.set(ev.who, 'interrupted'); return; }
       cur.states.set(ev.who, ev.ok ? 'done' : 'crashed');
       if (!ev.ok) {
         // la raison : ce que l'agent (ou Claude Code) a rendu en dernier, s'il y a quelque chose
@@ -923,13 +1325,22 @@ export class Bureau {
         this.onAgentCrash(cur, ev.who, last?.text ? last.text.replace(/\s+/g, ' ').slice(0, 200) : 'L’agent s’est arrêté sur une erreur.');
       }
     }
-    if (ev.k === 'hire' || ev.k === 'init') this.save();
+    // la consommation est gardée au fil de l'eau : une demande arrêtée ou plantée la garde (sauvegarde groupée, 1 s)
+    if (ev.k === 'hire' || ev.k === 'init' || ev.k === 'usage') this.save();
   }
 
   /** Additionne un échange à la consommation de la demande ; une séance trop grosse : Max passe la main. */
   private onUsage(cur: Current, ev: Extract<OfficeEvent, { k: 'usage' }>) {
     const name = ev.who === 'chef' ? 'Max' : (cur.log.find((x) => x.ev.k === 'hire' && x.ev.id === ev.who)?.ev as { name?: string } | undefined)?.name ?? 'Un agent';
-    if (!addUsage((cur.mission.usage ??= emptyUsage()), ev, name)) return;
+    const crossed = addUsage((cur.mission.usage ??= emptyUsage()), ev, name);
+    // Max au-delà de 80 000 jetons : il finit l'action en cours, écrit etat.md, et le bureau le relance dans une séance neuve
+    const l = cur.live;
+    if (ev.who === 'chef' && l && !l.fresh && !cur.renewAsked && ev.input + ev.cacheWrite + ev.cacheRead > CHEF_FRESH_TOKENS && cur.mission.status === 'working' && l.proc.alive) {
+      cur.renewAsked = true;
+      this.record(cur, { k: 'note', who: 'chef', text: `Contexte de Max au-delà de ${Math.round(CHEF_FRESH_TOKENS / 1000)} 000 jetons : il écrit etat.md, puis repart dans une séance neuve.`, level: 'info' });
+      l.proc.send(`[Message du bureau] Ton contexte dépasse ${Math.round(CHEF_FRESH_TOKENS / 1000)} 000 jetons. Finis l’action en cours (attends les rapports des agents déjà lancés), écris etat.md, puis termine ton tour par la ligne seule [Étape terminée] : tu repartiras dans une séance neuve.`);
+    }
+    if (!crossed) return;
     const k = Math.round(CONTEXT_ALERT / 1000);
     this.record(cur, { k: 'note', who: ev.who, text: `Contexte au-delà de ${k} 000 jetons : chaque action relit tout. Max va passer la suite à un agent neuf.`, level: 'warn' });
     const text = ev.who === 'chef'
@@ -946,6 +1357,17 @@ export class Bureau {
     cur.mission.lastActiveAt = Date.now();
     // des membres de l'équipe travaillent encore : Max reprendra la main quand ils auront rendu leur travail
     if (l && l.norm.present.size > 0 && r.ok && !cur.stopAsked) return;
+    if (l) l.fresh = false;
+    // une étape est finie (« [Étape terminée] ») : le bureau relance Max dans une séance neuve, qui part de etat.md
+    if (r.ok && !cur.stopAsked && cur.mission.status === 'working' && STEP_DONE.test((r.text.trim() || cur.lastChefText).trim())) {
+      // etat.md est écrit ; la séance neuve seulement si le contexte de Max dépasse le seuil réglé
+      if (FRESH && (this.freshNeeded(cur) || cur.renewAsked || !l?.proc.alive)) this.renew(cur, 'étape terminée');
+      else if (l) {
+        this.record(cur, { k: 'note', who: 'chef', text: `Étape terminée : Max garde sa séance (contexte de ${kTokens(this.chefContext(cur))} jetons, etat.md à jour).`, level: 'info' });
+        l.proc.send('[Message du bureau] etat.md est à jour. Passe à l’étape suivante du déroulé, dans cette séance.');
+      }
+      return;
+    }
     if (!r.ok && !cur.stopAsked && cur.mission.status === 'working') {
       const e = resultError(r.subtype, r.text);
       if (e.limit ? this.chefLimited(cur, r.text) : this.chefCrashed(cur, e.reason)) return;
@@ -967,8 +1389,19 @@ export class Bureau {
     return true;
   }
 
+  /** Une pause café est en cours pour cette demande, ou vient de commencer : un arrêt n'est pas un plantage. */
+  private pausing(cur: Current): boolean {
+    return !!this.memPause || this.state.pause?.missionId === cur.mission.id || (!!cur.pausedAt && Date.now() - cur.pausedAt < PAUSE_GRACE_MS);
+  }
+
+  private hireOf(cur: Current, id: string) {
+    const ev = cur.log.find((l) => l.ev.k === 'hire' && l.ev.id === id)?.ev;
+    return ev && ev.k === 'hire' ? ev : null;
+  }
+
   /** Max a planté : selon le réglage, on relance sa séance une fois (elle reprend où elle en était). */
   private chefCrashed(cur: Current, reason: string): boolean {
+    if (this.pausing(cur)) return false;
     this.record(cur, { k: 'state', who: 'chef', state: 'crashed', reason });
     this.notify('crash', `Max a planté : ${reason}`);
     const policy = this.settings.follow.onCrash;
@@ -986,7 +1419,7 @@ export class Bureau {
     const old = cur.live;
     if (old) {
       old.stopping = true;
-      for (const id of old.norm.present) { this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0 }); this.releaseSlot(cur, id); }
+      for (const id of old.norm.present) { this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, end: this.pausing(cur) ? (this.memPause ? 'memory' : 'paused') : 'interrupted' }); this.releaseSlot(cur, id); }
       old.norm.present.clear();
       cur.live = null;
       old.proc.kill();
@@ -1001,10 +1434,13 @@ export class Bureau {
   private finish(cur: Current, ok: boolean, text: string, ms: number, stopped: boolean) {
     const m = cur.mission;
     if (m.status !== 'working') return;
+    // fin ou arrêt de la demande : plus de verrou, et tous les serveurs, navigateurs et tests de la séance sont arrêtés
+    this.releaseRun((l) => l.mission === m.id);
+    this.sweep(cur, false);
     // ceux qui travaillaient encore (mission arrêtée, erreur) quittent leur poste
     const present = cur.live?.norm.present;
     if (present?.size) {
-      for (const id of present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0 });
+      for (const id of present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: this.memPause ? 'memory' as const : 'paused' as const } : stopped ? { end: 'interrupted' as const } : {}) });
       present.clear();
     }
     for (const id of [...cur.slots.values()].flatMap((x) => [...x])) this.releaseSlot(cur, id);
@@ -1015,7 +1451,7 @@ export class Bureau {
     m.endedAt = now;
     if (cur.busySince) m.workMs += now - cur.busySince;
     cur.busySince = null;
-    if (text) m.final = text.slice(0, 20000);
+    if (text) m.final = text.replace(STEP_MARK, '').trimEnd().slice(0, 20000);
     // la consommation de la demande, en dernière ligne du rapport
     const conso = usageLine(m.usage);
     if (conso && m.final !== undefined && !m.final.includes('\nConsommation : ')) m.final = `${m.final.trimEnd()}\n\n${conso}`;
@@ -1027,6 +1463,7 @@ export class Bureau {
     if (cur.budgetAsked) {
       const q = `J’ai consommé ${Math.round((cur.budgetUsed ?? 0) * 100)} % de la semaine sur cette demande (budget : ${this.settings.guard.budget} %). Je continue ?`;
       this.record(cur, { k: 'say', who: 'chef', text: q });
+      this.conv(cur, { at: Date.now(), who: 'max', via: 'bureau', text: q });
       cur.lastChefText = q;
       this.state.askedBy = m.id;
       this.notify('question', `Max : ${q}`);
@@ -1096,7 +1533,7 @@ export class Bureau {
       const message = reason ?? 'Claude Code s’est arrêté.';
       if (!cur.stopAsked) this.record(cur, { k: 'error', message });
       // les membres de l'équipe encore présents s'en vont
-      for (const id of l.norm.present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0 });
+      for (const id of l.norm.present) this.record(cur, { k: 'leave', who: id, ok: false, tokens: 0, tools: 0, ms: 0, ...(this.pausing(cur) ? { end: this.memPause ? 'memory' as const : 'paused' as const } : cur.stopAsked ? { end: 'interrupted' as const } : {}) });
       l.norm.present.clear();
       cur.live = l; // le temps de ranger les demandes ouvertes
       this.finish(cur, false, cur.lastChefText, 0, cur.stopAsked);
@@ -1108,6 +1545,8 @@ export class Bureau {
     const at = Date.now();
     this.broadcast({ t: 'ev', missionId: cur.mission.id, at, ev });
     if (ev.k === 'typing') return; // trop bavard pour l'enregistrement
+    // un agent parti sans finir (planté, pause café, interruption) : un nouvel agent sur la même tâche le « reprend »
+    if (ev.k === 'leave' && !ev.ok) { const h = this.hireOf(cur, ev.who); if (h) cur.unfinished.set(ev.who, { role: normRole(h.role), task: h.task, name: h.name }); }
     cur.log.push({ at, ev });
     if (cur.log.length > MAX_LOG) cur.log.splice(0, cur.log.length - MAX_LOG);
     void appendFile(path.join(this.recDir, `${cur.mission.id}.jsonl`), JSON.stringify({ at, ev }) + '\n').catch(() => {});
@@ -1116,7 +1555,8 @@ export class Bureau {
     this.histChain = this.histChain.then(() => this.history.add(m, ev, at, (w) => cur.models.get(w))).catch(() => {});
     // un agent noté « bloqué » qui se remet à bouger
     const who = 'who' in ev && typeof ev.who === 'string' ? ev.who : ev.k === 'hire' ? ev.id : '';
-    if (who && ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model' && cur.states.get(who) === 'blocked') {
+    if (who && ev.k !== 'state' && ev.k !== 'note' && ev.k !== 'model' && ev.k !== 'usage' && cur.states.get(who) === 'blocked') {
+      cur.blocks.delete(who);
       cur.states.set(who, 'working');
       this.record(cur, { k: 'state', who, state: 'working', reason: 'Reprend le travail' });
     }
@@ -1131,6 +1571,8 @@ export class Bureau {
         const rel = String(name);
         // les notes internes des pôles (interne/) restent dans le dossier, sans être montrées comme des rendus
         if (rel.split(path.sep).some((p) => p.startsWith('.') || p === 'node_modules') || rel.split(path.sep)[0] === 'interne') return;
+        // la conversation et la mémoire de Max ne sont pas des rendus
+        if (rel === 'conversation.jsonl' || rel === 'etat.md') return;
         const prev = cur.fileTimers.get(rel);
         if (prev) clearTimeout(prev);
         cur.fileTimers.set(rel, setTimeout(() => { cur.fileTimers.delete(rel); void this.fileChanged(cur, rel); }, 350));
@@ -1277,7 +1719,13 @@ export class Bureau {
     const who = (agentType && cur.live.norm.agentOfTaskId(String(p.agent_id ?? ''))) || 'chef';
     // Serena : seulement ses outils de lecture (les écritures passent par Write et Edit, surveillés ici)
     if (isSerenaTool(tool)) return serenaToolAllowed(tool) ? pass : { exit: 2, stderr: 'Cet outil de Serena est interdit dans le bureau (lecture seule) : modifie les fichiers avec Write ou Edit, et lance les commandes avec Bash.' };
+    if ((tool === 'Agent' || tool === 'Task' || tool === 'Bash') && this.memPause) await this.memWait(cur, who, tool === 'Bash' ? 'sa commande' : 'd’appeler un agent');
+    if ((tool === 'Agent' || tool === 'Task') && cur.servicesDown) return deny(`Services injoignables (${cur.servicesDown}) : pas de nouvel agent tant que ton patron ne les a pas relancés. Attends le message du bureau.`);
     if (tool === 'Agent' || tool === 'Task') return this.hookAgent(cur, input, String(p.tool_use_id ?? ''));
+    // les images jointes sont pour les agents : Max reçoit seulement leur liste
+    if (who === 'chef' && tool === 'Read' && /(^|[\\/])pieces-jointes[\\/][^\\/]+\.(jpe?g|png|webp)$/i.test(String(input.file_path ?? ''))) {
+      return deny('Les images jointes sont pour tes agents : confie-les à ceux qui en ont besoin (leur chemin dans le brief, 10 au plus par agent), sans les ouvrir toi-même.');
+    }
     let why: string | null = null;
     // un rappel ajouté au contexte de l'agent, sans bloquer l'appel (une commande longue sans redirection)
     let hint: string | null = null;
@@ -1290,6 +1738,25 @@ export class Bureau {
     if (tool === 'Bash') {
       const cmd = String(input.command ?? '');
       hint = longOutputHint(cmd);
+      // services injoignables : pas de tests (ils échoueraient pour rien)
+      if (cur.servicesDown && longKinds(cmd).some((k) => k === 'tests' || k === 'playwright')) return deny(`Services injoignables (${cur.servicesDown}) : pas de tests tant que ton patron ne les a pas relancés.`);
+      // plusieurs suites de tests en même temps, ou en arrière-plan : refusé
+      const par = parallelTests(cmd, input.run_in_background === true);
+      if (par) { this.record(cur, { k: 'note', who, text: par, level: 'warn' }); return deny(par); }
+      // une seule commande longue à la fois par dépôt
+      const kinds = longKinds(cmd);
+      if (kinds.length) {
+        const repo = (cur.mission.projectId ? this.project(cur.mission.projectId)?.path : null) ?? cur.mission.folder;
+        const lock = this.runLocks.get(repo);
+        const id = String(p.tool_use_id ?? '');
+        const alive = lock && Date.now() - lock.since < 45 * 60_000 && (lock.mission !== cur.mission.id || cur.openActs.has(lock.id) || Date.now() - lock.since < 10_000);
+        if (lock && alive && lock.id !== id) {
+          const msg = `Une suite tourne déjà (${lock.name}, ${LONG_LABEL[lock.kind as keyof typeof LONG_LABEL] ?? lock.kind}, depuis ${Math.max(1, Math.round((Date.now() - lock.since) / 60_000))} min) : attends sa fin.`;
+          this.record(cur, { k: 'note', who, text: `Refusé : ${msg}`, level: 'warn' });
+          return deny(msg);
+        }
+        this.runLocks.set(repo, { id, who, name: who === 'chef' ? 'Max' : this.hireOf(cur, who)?.name ?? 'un agent', kind: kinds[0], since: Date.now(), mission: cur.mission.id });
+      }
       // « Lecture seule » : relu à chaque appel (l'accès peut changer pendant la demande)
       why = this.projectReadOnlyBash(cur, cmd, typeof p.cwd === 'string' ? p.cwd : '');
       if (why) why = withHint(why, 'shell');
@@ -1300,7 +1767,12 @@ export class Bureau {
         const v = classifyBash(cmd, await this.shellContext(cur));
         if (v.kind === 'deny') why = withHint(v.why, 'shell');
         else {
-          const asks = [...(git?.asks ?? []), ...(v.kind === 'ask' ? v.asks : [])].filter((a) => !cur.permKeys.has(a.key));
+          // supprimer (ou écraser) un fichier suivi par Git : la permission, avec la liste des fichiers
+          const proj = cur.mission.projectId ? this.project(cur.mission.projectId) : null;
+          const cwd = typeof p.cwd === 'string' && path.isAbsolute(p.cwd) ? p.cwd : proj?.path ?? cur.mission.folder;
+          const tracked = proj ? await trackedAmong(proj.path, cwd, deletionTargets(cmd, cwd)) : [];
+          const del = tracked.length ? [{ key: `rm-suivi:${tracked.sort().join(',')}`, label: deletionLabel(tracked) }] : [];
+          const asks = [...(git?.asks ?? []), ...del, ...(v.kind === 'ask' ? v.asks : [])].filter((a) => !cur.permKeys.has(a.key));
           if (asks.length) {
             const r = await this.askPermission(cur, who, cmd, asks);
             if (r === 'no') why = withHint(`Refusé par ton patron : ${asks.map((a) => a.label).join(' ; ')}.`, 'refused');
@@ -1310,7 +1782,8 @@ export class Bureau {
       }
     } else {
       const file = String(input.file_path ?? input.notebook_path ?? '');
-      if (pole === 'relecture') why = checkReviewWrite(file);
+      if (file && path.resolve(file).startsWith(COMM_SKILLS_DIR + path.sep)) why = 'Les fiches de compétences du bureau se lisent, elles ne se modifient pas : écris dans le dossier de la demande.';
+      else if (pole === 'relecture') why = checkReviewWrite(file);
       why ??= this.projectWrite(cur, file);
     }
     if (!why) return withHintCtx(pass);
@@ -1345,7 +1818,7 @@ export class Bureau {
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.settleAsk(requestId, 'no', true), ASK_WAIT_MS);
       timer.unref();
-      this.hookAsks.set(requestId, { cur, who, asks, resolve, timer });
+      this.hookAsks.set(requestId, { cur, who, asks, resolve, timer, at: Date.now(), detail: cmd });
     });
   }
 
@@ -1377,8 +1850,11 @@ export class Bureau {
   /** Un appel Agent : le modèle du pôle (ou son repli), sa puissance, et une place libre. */
   private async hookAgent(cur: Current, input: Json, id: string): Promise<HookReply> {
     const role = roleOfType(String(input.subagent_type ?? ''));
-    if (role === 'renfort' || role === 'chef') return deny('Seuls les pôles du bureau peuvent être appelés : chercheur, designer, developpeur, relecteur, redacteur.');
+    if (role === 'renfort' || role === 'chef') return deny('Seuls les pôles du bureau peuvent être appelés : chercheur, designer, developpeur, relecteur, redacteur, communicant.');
     const pole = role;
+    // les images jointes : 10 au plus par agent
+    const imgs = citedImages(String(input.prompt ?? ''));
+    if (imgs.length > MAX_IMAGES_PER_AGENT) return deny(`${MAX_IMAGES_PER_AGENT} images jointes au plus par agent (ce brief en cite ${imgs.length}) : partage-les entre plusieurs agents.`);
     const s = this.settings;
     const conf = s.team[pole];
     const model = poleModel(s, pole, this.limited());
@@ -1399,6 +1875,9 @@ export class Bureau {
     const finalModel = small ? asked : model;
     const effort = small ? (asked === 'haiku' ? String(input.effort ?? 'low') : String(input.effort ?? conf.effort)) : conf.effort;
     cur.models.set(id, finalModel);
+    // la tâche d'un agent arrêté en cours de route : le nouvel agent vérifie d'abord l'état réel
+    const takeover = [...cur.unfinished.values()].some((u) => u.role === pole && sameTask(u.task, String(input.description ?? '')));
+    if (takeover && typeof input.prompt === 'string' && !input.prompt.includes(TAKEOVER_TEXT.trim())) input.prompt = `${input.prompt}${TAKEOVER_TEXT}`;
     this.record(cur, { k: 'model', who: id, model: finalModel, effort, ...(!small && model !== conf.model ? { from: conf.model, reason: `quota de ${modelLabel(conf.model)} plein` } : {}) });
     return {
       exit: 0,
@@ -1436,6 +1915,8 @@ export class Bureau {
 
   /** Un agent a planté : selon le réglage, on le fait relancer une fois, on prévient, ou on arrête la demande. */
   private onAgentCrash(cur: Current, who: string, reason: string) {
+    // pendant une pause café : pas de « planté », pas de relance, pas d'alerte (seule l'alerte de pause part)
+    if (this.pausing(cur)) { cur.states.set(who, 'pause'); this.record(cur, { k: 'state', who, state: 'pause', reason: this.memPause ? 'Pause mémoire' : 'Mis en pause par le garde-fou' }); return; }
     const policy = this.settings.follow.onCrash;
     const name = cur.log.find((l) => l.ev.k === 'hire' && l.ev.id === who)?.ev as { name?: string; role?: string } | undefined;
     const label = name?.name ?? (who === 'chef' ? 'Max' : 'Un agent');
@@ -1445,27 +1926,56 @@ export class Bureau {
     if (policy === 'retry' && who !== 'chef' && !cur.relaunched.has(who)) this.relaunch(who, true);
   }
 
-  /** Toutes les 30 s : un agent sans aucun événement depuis le délai réglé est noté « bloqué ». */
+  private releaseRun(match: (l: { id: string; who: string; mission: string }) => boolean) {
+    for (const [repo, l] of this.runLocks) if (match(l)) this.runLocks.delete(repo);
+  }
+
+  /**
+   * Le ménage : les processus de la séance (serveurs de dev, vite, navigateurs, lanceurs de tests) sont arrêtés ;
+   * onlyOrphans : seulement ceux qui ne descendent plus de Claude Code (au rapport d'un agent). Jamais Docker, Serena,
+   * le serveur du bureau ni Claude Code. Ce qui a été arrêté est noté dans le journal.
+   */
+  sweep(cur: Current, onlyOrphans: boolean): string[] {
+    const procs = sessionProcs(cur.seance, this.procDir);
+    const victims = toStop(procs, cur.live?.proc.pid, onlyOrphans).filter((p) => p.pid !== process.pid && killable(p.cmd));
+    const names: string[] = [];
+    for (const p of victims) {
+      try { process.kill(p.pid, 'SIGTERM'); names.push(`${shortName(p.cmd)} (${p.pid})`); } catch { /* déjà parti */ }
+    }
+    if (names.length) this.record(cur, { k: 'note', who: 'chef', text: `Ménage : ${names.length > 1 ? 'processus arrêtés' : 'processus arrêté'} ${names.join(', ')}.`, level: 'info' });
+    return names;
+  }
+
+  /**
+   * Toutes les 30 s : un agent qui n'avance plus est noté « bloqué », avec la raison (permission attendue, commande
+   * longue, processus arrêté, pause mémoire, services injoignables, ou aucune action depuis le délai réglé).
+   */
   private watchdog() {
     const cur = this.current;
     const l = cur?.live;
     if (!cur || !l || cur.mission.status !== 'working') return;
-    const delay = this.settings.follow.blockedMin;
     const now = Date.now();
-    const asking = (id: string) => [...this.hookAsks.values()].some((h) => h.cur === cur && h.who === id);
-    const waiting = (id: string) => l.norm.pendingRequests().length > 0 && (id === 'chef' || cur.states.get(id) === 'waiting') || cur.states.get(id) === 'queued' || asking(id);
+    const running = l.proc.running;
     const ids = ['chef', ...l.norm.present];
     for (const id of ids) {
+      if (cur.states.get(id) === 'queued' || cur.states.get(id) === 'pause') continue;
+      // une question de Max attend ta réponse : ce n'est pas un blocage
+      if (id === 'chef' && l.norm.pendingRequests().length > 0) continue;
+      const ask = [...this.hookAsks.values()].filter((h) => h.cur === cur && h.who === id).map((h) => ({ detail: h.detail ?? h.asks.map((a) => a.label).join(', '), at: h.at ?? now }))[0] ?? null;
+      const act = [...cur.openActs.values()].filter((a) => a.who === id && a.tool !== 'Agent' && a.tool !== 'Task').sort((a, b) => a.at - b.at)[0] ?? null;
       // Max attend son équipe : ce n'est pas un blocage tant qu'un agent travaille, et son délai ne compte
       // qu'à partir de la dernière activité de toute la demande (un rapport rendu compris)
-      if (id === 'chef' && l.norm.present.size > 0) continue;
+      if (id === 'chef' && l.norm.present.size > 0 && running && !ask) continue;
       const last = id === 'chef' ? chefLastActivity(l.norm.lastSeen, cur.busySince) : Math.max(l.norm.lastSeen.get(id) ?? 0, cur.busySince ?? 0);
-      const min = blockedFor(now, last, delay, waiting(id));
-      if (!min || cur.states.get(id) === 'blocked') continue;
+      const why = blockReason({ now, delayMin: this.settings.follow.blockedMin, ask, act, running, memory: !!this.memPause, services: this.servicesDown(cur), lastSeen: last });
+      const prev = cur.blocks.get(id);
+      if (!why) continue;
+      if (prev && prev.cause === why.cause && prev.detail === why.detail) continue;
+      cur.blocks.set(id, why);
       cur.states.set(id, 'blocked');
-      const name = id === 'chef' ? 'Max' : (cur.log.find((x) => x.ev.k === 'hire' && x.ev.id === id)?.ev as { name?: string } | undefined)?.name ?? 'Un agent';
-      this.record(cur, { k: 'state', who: id, state: 'blocked', reason: `Bloqué · ${min} min sans aucune action` });
-      this.notify('blocked', `${name} est bloqué depuis ${min} min (« ${cur.mission.title} »).`);
+      const name = id === 'chef' ? 'Max' : this.hireOf(cur, id)?.name ?? 'Un agent';
+      this.record(cur, { k: 'state', who: id, state: 'blocked', reason: why.text, cause: why.cause, since: why.since, ...(why.detail ? { detail: why.detail } : {}) });
+      this.notify('blocked', `${name} est bloqué : ${why.text} (« ${cur.mission.title} »).`);
     }
   }
 
@@ -1479,7 +1989,7 @@ export class Bureau {
     this.record(cur, { k: 'note', who, text: auto ? 'Relance automatique (une fois).' : 'Relance demandée.', level: 'info' });
     const text = `${hire.name} (pôle ${ROLES[normRole(hire.role)].label}) a planté sur « ${hire.task} ». Relance-le une seule fois, avec la même mission (subagent_type ${hire.type}).`;
     if (cur.mission.status === 'working' && cur.live?.proc.alive) cur.live.proc.send(text);
-    else this.say(text);
+    else this.say(text, { from: 'bureau' });
   }
 
   /** Une alerte (Telegram, si relié et si la case est cochée dans l'onglet Suivi). */
@@ -1513,10 +2023,18 @@ export class Bureau {
       // le merge vers la base n'est permis que si lint, typage, tests et build sont verts : le bureau les lance lui-même
       const checks = proj.commands.filter((c) => c.confirmed && c.name !== 'Merge');
       if (!checks.length) return no('Merge refusé : aucune commande de vérification confirmée pour ce projet (fiche du projet, « Commandes détectées »).');
+      const down = await this.checkServices(proj);
+      if (down.length) return no(`Merge refusé : ${down.join(', ')}. Les tests échoueraient pour rien : attends que ton patron relance les services (bouton « Relancer les services »).`);
+      const lim = proj.checkMinutes ?? { tests: 20, other: 10 };
       for (const c of checks) {
-        const r = await new Promise<{ ok: boolean; out: string }>((resolve) => execFile('sh', ['-c', c.cmd], { cwd: proj.path, timeout: 15 * 60_000, maxBuffer: 16 * 1024 * 1024 }, (e, out, err) => resolve({ ok: !e, out: `${out}${err}`.slice(-600) })));
-        this.record(cur, { k: 'note', who: 'chef', text: `Vérification avant merge : ${c.name} (${c.cmd}) ${r.ok ? 'verte' : 'en échec'}.`, level: r.ok ? 'info' : 'warn' });
-        if (!r.ok) return no(`Merge refusé : ${c.name} (${c.cmd}) n’est pas vert.\n${r.out}`);
+        this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: 'running' });
+        const maxMs = (isTestCheck(c.name, c.cmd) ? lim.tests : lim.other) * 60_000;
+        const r = await runCheck(c.cmd, proj.path, maxMs, this.checkSilentMs, { ...process.env, BUREAU_SEANCE: cur.seance });
+        // rouge, avec la raison : « tests arrêtés : plus aucune sortie depuis 5 min, dernière ligne : … »
+        const why = r.reason ? `${c.name.toLowerCase()} ${r.reason}` : r.ok ? '' : 'en échec';
+        this.record(cur, { k: 'check', name: c.name, cmd: c.cmd, state: r.ok ? 'ok' : 'fail', ...(r.ok ? {} : { reason: why }) });
+        this.record(cur, { k: 'note', who: 'chef', text: `Vérification avant merge : ${c.name} (${c.cmd}) ${r.ok ? 'verte' : r.reason ? `rouge (${why})` : 'en échec'}.`, level: r.ok ? 'info' : 'warn' });
+        if (!r.ok) return no(r.reason ? `Merge refusé : ${why}. Regarde pourquoi (un test qui attend un service, un serveur resté ouvert…) avant de relancer.\n${r.out}` : `Merge refusé : ${c.name} (${c.cmd}) n’est pas vert.\n${r.out}`);
       }
       cur.baseOpen = true;
     }
@@ -1559,7 +2077,7 @@ export class Bureau {
     if (!cur) return p ? `☕ Pause café : reprise ${whenFr(p.resumeAt)}.` : 'Personne au bureau : aucune demande en cours.';
     const hires = cur.log.filter((l) => l.ev.k === 'hire').map((l) => l.ev as Extract<OfficeEvent, { k: 'hire' }>);
     const present = cur.live?.norm.present ?? new Set<string>();
-    const lines = hires.filter((h) => present.has(h.id)).map((h) => `• ${h.name} (${ROLES[normRole(h.role)].label}) : ${cur.states.get(h.id) === 'blocked' ? 'bloqué' : cur.states.get(h.id) === 'queued' ? 'attend une place' : 'travaille'} · ${h.task}`);
+    const lines = hires.filter((h) => present.has(h.id)).map((h) => `• ${h.name} (${ROLES[normRole(h.role)].label}) : ${cur.states.get(h.id) === 'blocked' ? `bloqué (${cur.blocks.get(h.id)?.text ?? 'sans raison connue'})` : cur.states.get(h.id) === 'queued' ? 'attend une place' : 'travaille'} · ${h.task}`);
     const q = this.quota;
     return `<b>${cur.mission.title}</b> · ${cur.mission.status === 'working' ? 'en cours' : cur.mission.status === 'done' ? 'terminée' : 'arrêtée'}${p ? ' · ☕ pause café' : ''}\n${lines.join('\n') || 'Max travaille seul.'}${q ? `\nÉnergie : 5 h ${Math.round(q.fiveHour * 100)} %${q.sevenDay !== undefined ? `, semaine ${Math.round(q.sevenDay * 100)} %` : ''}` : ''}`;
   }
@@ -1601,6 +2119,9 @@ export class Bureau {
     if (this.projects.some((p) => p.path === abs)) throw new Error('Ce dossier est déjà un projet du bureau.');
     if (abs === this.dir || abs.startsWith(this.dir + path.sep)) throw new Error('Le dossier du bureau ne peut pas être un projet.');
     const p = await newProject(abs);
+    // un docker-compose avec Postgres ou Redis : les services à vérifier et la commande de relance sont préremplis
+    const svc = detectServices(abs);
+    if (svc && !p.services?.length) { p.services = svc.services; p.restartCmd = svc.restartCmd; }
     this.projects.push(p);
     this.save();
     await this.sendProjects();
@@ -1673,6 +2194,15 @@ export class Bureau {
     }
     if (typeof patch.chain === 'boolean') p.chain = patch.chain;
     if (typeof patch.serena === 'boolean') p.serena = patch.serena;
+    if (patch.checkMinutes && typeof patch.checkMinutes === 'object') {
+      const n = (v: unknown, d: number) => Math.max(1, Math.min(120, Math.round(Number(v) || d)));
+      p.checkMinutes = { tests: n(patch.checkMinutes.tests, 20), other: n(patch.checkMinutes.other, 10) };
+    }
+    if (Array.isArray(patch.services)) {
+      p.services = patch.services.slice(0, 10).map((x) => ({ name: String(x.name ?? '').trim().slice(0, 30), host: String(x.host ?? '').trim().slice(0, 100), port: Math.round(Number(x.port)), type: (['postgres', 'redis', 'tcp'] as const).find((t) => t === x.type) ?? 'tcp' as const }))
+        .filter((x) => x.name && /^[\w.-]+$/.test(x.host) && x.port > 0 && x.port < 65536);
+    }
+    if (typeof patch.restartCmd === 'string') p.restartCmd = patch.restartCmd.trim().slice(0, 300);
     if (typeof patch.backlogFile === 'string') { const f = patch.backlogFile.trim(); if (!f.includes('..') && !path.isAbsolute(f)) p.backlogFile = f.slice(0, 200); }
   }
 
@@ -1733,6 +2263,16 @@ export class Bureau {
       toValidate: cur && cur.mission.status !== 'working' ? (/À valider\s*:\s*(.+)$/im.exec(last)?.[1] ?? '') : '',
       missions: Object.fromEntries(this.state.missions.filter((m) => m.projectId === p.id && m.requestId).sort((a, b) => a.createdAt - b.createdAt)
         .map((m) => [m.requestId!, { missionId: m.id, working: m.status === 'working', ...(m.usage ? { tokens: tokensOf(totalUsage(m.usage)) } : {}) }])),
+      requests: this.state.missions.filter((m) => m.projectId === p.id).sort((a, b) => b.createdAt - a.createdAt).map((m) => {
+        const t = m.usage ? totalUsage(m.usage) : null;
+        const all = t ? tokensOf(t) : 0;
+        const top = m.usage ? Object.values(m.usage.byAgent).sort((a, b) => b.tokens - a.tokens)[0] : undefined;
+        return {
+          missionId: m.id, id: m.requestId ?? '', title: m.title, at: m.createdAt, status: m.status,
+          step: (m.requestId && rows?.find((r) => r.id === m.requestId)?.step) || '',
+          tokens: all, cacheReadPct: all && t ? Math.round((t.cacheRead / all) * 100) : 0, top: top ? { name: top.name, tokens: top.tokens } : null,
+        };
+      }),
     };
   }
 
@@ -1869,6 +2409,31 @@ export class Bureau {
     const target = path.resolve(m.folder, file);
     if (!target.startsWith(m.folder + path.sep) || !existsSync(target)) throw new Error('Ce fichier n’est pas dans le dossier de la mission.');
     return { m, target };
+  }
+
+  /** Les notes internes d'une demande (interne/), les plus récentes d'abord (1 000 au plus). */
+  async internalFiles(missionId: string): Promise<FileInfo[]> {
+    const { m } = this.inside(missionId);
+    const root = path.join(m.folder, 'interne');
+    const out: FileInfo[] = [];
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 4 || out.length >= 1000) return;
+      const items = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const it of items) {
+        if (it.name.startsWith('.')) continue;
+        const abs = path.join(dir, it.name);
+        if (it.isDirectory()) await walk(abs, depth + 1);
+        else if (it.isFile()) {
+          const st = await stat(abs).catch(() => null);
+          if (!st) continue;
+          const rel = path.relative(m.folder, abs).split(path.sep).join('/');
+          out.push({ path: rel, name: it.name, ext: path.extname(it.name).slice(1).toLowerCase(), size: st.size, at: st.mtimeMs, by: 'chef' });
+          if (out.length >= 1000) return;
+        }
+      }
+    };
+    await walk(root, 0);
+    return out.sort((a, b) => b.at - a.at);
   }
 
   /** Ouvre le dossier de la mission (ou un de ses fichiers) avec l'appli par défaut. */

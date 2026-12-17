@@ -12,6 +12,7 @@ import type { OfficeEvent, ServerMsg } from '../shared/protocol.ts';
 import { SERENA_VERSION } from '../shared/serena.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'bureau-test-'));
+process.env.BUREAU_MEM_FILE = '/nonexistent/meminfo'; // la mémoire réelle de la machine ne met pas les tests en pause
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 const { Bureau } = await import('../server/bureau.ts');
 const fake = { path: path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake', 'claude.mjs'), version: '2.1.327' };
@@ -235,7 +236,7 @@ test('Actualiser : pause gardée au plafond, levée sous le plafond (état péri
   assert.equal(r2, 'Mesure en cours…');
   assert.equal(b.pauseInfo(), null);
   assert.equal(b.quota?.fiveHour, 0.2);
-  await until(() => b.current?.mission.status === 'done' && /mène la mission à son terme/.test(b.current.mission.final ?? ''));
+  await until(() => b.current?.mission.status === 'done' && /agent qui reprend la tâche/.test(b.current.mission.final ?? ''));
   assert.match(b.current!.mission.final ?? '', /première demande : « SILENCE au travail »/, 'même séance (--resume)');
   // la pause enregistrée est effacée du disque
   await new Promise((r) => setTimeout(r, 1300));
@@ -251,6 +252,10 @@ test('Longue séance : avertissement avant de la reprendre, « Reprendre quand m
   await until(done(b));
   delete process.env.FAKE_CONTEXT;
   const m = b.current!.mission;
+  // une ancienne demande, sans etat.md (au-delà de 80 000 jetons, le bureau a demandé etat.md : on l'efface)
+  await until(() => existsSync(path.join(m.folder, 'etat.md')));
+  await new Promise((r) => setTimeout(r, 100));
+  rmSync(path.join(m.folder, 'etat.md'));
   assert.equal(m.contextTokens, 200010);
   // un message dans la mission terminée : gardé, rien n'est envoyé, le bureau demande
   assert.match(String(b.say('Et la suite ?')), /environ 200\s000 jetons/);

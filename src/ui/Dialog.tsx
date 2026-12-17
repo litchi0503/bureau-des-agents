@@ -6,7 +6,8 @@ import { ROLES } from '../../shared/activity.ts';
 import { sfx } from '../audio/sfx.ts';
 import { world } from '../engine/instance.ts';
 import { robotSprite } from '../engine/robots.ts';
-import { useOffice } from '../state/store.ts';
+import { drafts, useOffice } from '../state/store.ts';
+import { ACCEPT_ATTR, imageFiles, prepareImage, type Attachment } from './attach.ts';
 import { tidy } from './tidy.ts';
 import { dictationHelp, useDictation } from './voice.ts';
 
@@ -161,6 +162,33 @@ function Composer() {
   const area = useRef<HTMLTextAreaElement>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  // le brouillon de cette demande (ou de la prochaine, par projet) : gardé à chaque frappe, rendu au retour
+  const key = mission ? mission.id : `new:${projectId || ''}`;
+  const loaded = useRef('');
+  useEffect(() => {
+    let t = drafts.get(key);
+    // envoyé mais jamais accusé par le serveur (bureau coupé, page rechargée) : le texte revient
+    const p = drafts.getPending(key);
+    if (p && Date.now() - p.at > 10_000) { drafts.dropPending(key); if (!t.includes(p.text)) t = t ? `${t}\n${p.text}` : p.text; }
+    loaded.current = key;
+    setText(t);
+  }, [key]);
+  useEffect(() => { if (loaded.current === key) drafts.set(key, text); }, [text, key]);
+  // une erreur juste après l'envoi : le texte revient dans le champ
+  const toasts = useOffice((s) => s.toasts);
+  useEffect(() => {
+    const last = toasts[toasts.length - 1];
+    const p = drafts.getPending(key);
+    if (last?.kind === 'error' && p && Date.now() - p.at < 15_000) { drafts.dropPending(key); setText((cur) => (cur ? cur : p.text)); }
+  }, [toasts, key]);
+  // la zone grandit avec le texte, jusqu'à 10 lignes
+  useEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const line = parseFloat(getComputedStyle(el).lineHeight) || 21;
+    el.style.height = `${Math.min(el.scrollHeight + 2, line * 10 + 22)}px`;
+  }, [text]);
 
   // un exemple choisi ailleurs (ou « demander une retouche ») remplit la zone de texte
   useEffect(() => {
@@ -178,27 +206,71 @@ function Composer() {
     ? 'Dis à Max ce que tu veux… (par exemple : analyse mes 5 concurrents)'
     : mode === 'steer' ? 'Une précision pour Max ? Il la lira entre deux étapes.' : 'Demande une retouche à Max… ou lance une nouvelle mission.';
 
+  // les images jointes : trombone, glisser-déposer, Ctrl+V, photo (téléphone)
+  const [atts, setAtts] = useState<Attachment[]>([]);
+  const [drag, setDrag] = useState(false);
+  const limits = useOffice((s) => s.settings.attachments ?? { perMessage: 5, perRequest: 30 });
+  const already = useOffice((s) => (mission ? s.files.filter((f) => f.path.startsWith('pieces-jointes/') && /\.(jpe?g|png|webp)$/i.test(f.path)).length : 0));
+  const toast = useOffice((s) => s.toast);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const photoInput = useRef<HTMLInputElement>(null);
+  const addFiles = async (files: File[]) => {
+    if (!files.length || replaying || demo) return;
+    const room = Math.min(limits.perMessage - atts.length, limits.perRequest - already - atts.length);
+    if (room <= 0) { toast('error', atts.length >= limits.perMessage ? `${limits.perMessage} images au plus par message.` : `${limits.perRequest} images au plus par demande.`); return; }
+    if (files.length > room) toast('error', `J’en garde ${room} : ${limits.perMessage} images au plus par message, ${limits.perRequest} par demande.`);
+    for (const f of files.slice(0, room)) {
+      try { const a = await prepareImage(f); setAtts((x) => [...x, a]); } catch (e) { toast('error', e instanceof Error ? e.message : String(e)); }
+    }
+  };
+  const dropAtt = (id: number) => setAtts((x) => { const a = x.find((y) => y.id === id); if (a) URL.revokeObjectURL(a.url); return x.filter((y) => y.id !== id); });
+
   const submit = () => {
     const t = text.trim();
-    if (!t || replaying) return;
+    if (replaying || (!t && !(atts.length && mode !== 'new'))) return;
+    const images = atts.length ? atts.map(({ type, data, caption, name }) => ({ type, data, caption: caption.trim(), name })) : undefined;
     if (dict.listening) dict.stop();
     if (mode === 'new' && bypass && allowBypass && !window.confirm('Ignorer le garde-fou pour cette demande ? L’équipe pourra utiliser ton abonnement jusqu’à 100 %, sans pause café.')) return;
     sfx('send');
     if (mode === 'new') {
-      send({ t: 'start', prompt: t, bypass: bypass && allowBypass, projectId: projectId || undefined, ...(contextFrom ? { contextFrom: contextFrom.missionId } : {}) });
+      send({ t: 'start', prompt: t, bypass: bypass && allowBypass, projectId: projectId || undefined, ...(contextFrom ? { contextFrom: contextFrom.missionId } : {}), ...(images ? { images } : {}) });
       useOffice.setState({ contextFrom: null });
-    } else send({ t: 'say', text: t });
+    } else send({ t: 'say', text: t, ...(images ? { images } : {}) });
+    for (const a of atts) URL.revokeObjectURL(a.url);
+    setAtts([]);
+    // le brouillon n'est effacé qu'à l'accusé du serveur : en attendant, il est gardé à part
+    if (t) drafts.pending(key, t);
     setText('');
     setBypass(false);
   };
 
   return (
-    <div className="composer">
+    <div
+      className={`composer ${drag ? 'dragging' : ''}`}
+      onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true); } }}
+      onDragLeave={() => setDrag(false)}
+      onDrop={(e) => { const f = imageFiles(e.dataTransfer.files); if (f.length) { e.preventDefault(); void addFiles(f); } setDrag(false); }}
+    >
+      {atts.length > 0 && (
+        <ul className="atts" aria-label="Images jointes">
+          {atts.map((a) => (
+            <li key={a.id} className="att">
+              <img src={a.url} alt={a.name} />
+              <button className="att-x" aria-label={`Retirer ${a.name}`} onClick={() => dropAtt(a.id)}>✕</button>
+              <input value={a.caption} maxLength={300} placeholder="Légende" aria-label={`Légende de ${a.name}`} onChange={(e) => setAtts((x) => x.map((y) => (y.id === a.id ? { ...y, caption: e.target.value } : y)))} />
+            </li>
+          ))}
+        </ul>
+      )}
       <div className={`composer-row ${dict.listening ? 'listening' : ''}`}>
+        <input ref={fileInput} type="file" accept={ACCEPT_ATTR} multiple hidden onChange={(e) => { void addFiles(imageFiles(e.target.files)); e.target.value = ''; }} />
+        <input ref={photoInput} type="file" accept="image/*" multiple hidden onChange={(e) => { void addFiles(imageFiles(e.target.files)); e.target.value = ''; }} />
         <textarea
+          onPaste={(e) => { const f = imageFiles(e.clipboardData?.files); if (f.length) { e.preventDefault(); void addFiles(f); } }}
           ref={area}
           value={text}
-          rows={2}
+          rows={3}
+          aria-label="Ton message à Max (Entrée pour envoyer, Maj + Entrée pour aller à la ligne)"
           placeholder={demo ? 'C’est une démo : la vraie version tourne sur ton ordinateur, avec Claude Code.' : replaying ? 'Rediffusion en cours…' : placeholder}
           disabled={replaying}
           onChange={(e) => setText(e.target.value)}
@@ -206,6 +278,12 @@ function Composer() {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); }
           }}
         />
+        <button className="mic clip" title="Joindre des images (ou glisse-les ici, ou colle-les avec Ctrl+V)" aria-label="Joindre des images" disabled={replaying || demo} onClick={() => fileInput.current?.click()}>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" d="M20 11.5 12.2 19.3a5 5 0 0 1-7.1-7.1l8.2-8.2a3.4 3.4 0 0 1 4.8 4.8l-8.1 8.1a1.7 1.7 0 0 1-2.4-2.4l7.4-7.4" /></svg>
+        </button>
+        <button className="mic photo" title="Joindre une photo (appareil photo ou galerie)" aria-label="Joindre une photo" disabled={replaying || demo} onClick={() => photoInput.current?.click()}>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" d="M4 8h3l2-3h6l2 3h3v11H4z" /><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" strokeWidth="2" /></svg>
+        </button>
         <button
           className={`mic ${dict.listening ? 'on' : ''}`}
           title={dict.listening ? 'Arrêter la dictée' : 'Dicter (en français)'}
@@ -217,16 +295,16 @@ function Composer() {
         </button>
         {busy && !replaying ? (
           <>
-            {text.trim() && <button className="btn primary send" onClick={submit}>Envoyer</button>}
-            <button className="btn stop" onClick={() => { sfx('click'); send({ t: 'stop' }); }}>■ Arrêter</button>
+            {(text.trim() || atts.length > 0) && <button className="btn primary send" aria-label="Envoyer" onClick={submit}><span className="btn-label">Envoyer</span><span className="btn-ico" aria-hidden="true">➜</span></button>}
+            <button className="btn stop" aria-label="Arrêter" onClick={() => { sfx('click'); send({ t: 'stop' }); }}>■<span className="btn-label"> Arrêter</span></button>
           </>
         ) : (
-          <button className="btn primary send" disabled={!text.trim() || replaying} onClick={submit}>
-            {mode === 'new' ? 'C’est parti' : 'Envoyer'} <span aria-hidden="true">➜</span>
+          <button className="btn primary send" aria-label={mode === 'new' ? 'C’est parti' : 'Envoyer'} disabled={(!text.trim() && !(atts.length > 0 && mode !== 'new')) || replaying} onClick={submit}>
+            <span className="btn-label">{mode === 'new' ? 'C’est parti' : 'Envoyer'} </span><span aria-hidden="true">➜</span>
           </button>
         )}
         {mode === 'retouch' && !replaying && (
-          <button className="btn ghost" title="Range cette mission et repars de zéro (sinon, ton message continue la mission)" onClick={() => { sfx('click'); send({ t: 'new' }); }}>＋ Nouvelle demande</button>
+          <button className="btn ghost" aria-label="Nouvelle demande" title="Range cette mission et repars de zéro (sinon, ton message continue la mission)" onClick={() => { sfx('click'); send({ t: 'new' }); }}>＋<span className="btn-label"> Nouvelle demande</span></button>
         )}
       </div>
       {mode === 'new' && contextFrom && !replaying && (

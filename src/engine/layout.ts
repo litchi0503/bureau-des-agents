@@ -42,6 +42,7 @@ export interface Zone { role: Role; label: string; x: number; y: number; w: numb
 /** Les îlots du bureau (le tapis au sol et l'étiquette), un par pôle. */
 export const ZONES: Zone[] = [
   { role: 'redaction', label: 'Rédaction', x: 1, y: 3, w: 6, h: 3 },
+  { role: 'communication', label: 'Communication', x: 1, y: 6, w: 6, h: 3 },
   { role: 'recherche', label: 'Recherche', x: 1, y: 10, w: 6, h: 3 },
   { role: 'code', label: 'Code', x: 15, y: 3, w: 6, h: 3 },
   { role: 'design', label: 'Design', x: 15, y: 6, w: 6, h: 3 },
@@ -55,6 +56,8 @@ const DESKS: Record<Exclude<Pole, 'chef'>, [number, number][]> = {
   recherche: [[1, 12], [3, 12], [5, 12]],
   // un bureau libre, en haut à gauche
   redaction: [[1, 5], [3, 5], [5, 5]],
+  // entre Recherche et Rédaction, sur le mur de gauche
+  communication: [[1, 8], [3, 8], [5, 8]],
   // près du serveur
   code: [[15, 5], [17, 5], [19, 5]],
   // près du chevalet et de son écran de maquettes
@@ -89,8 +92,10 @@ function build(places: Partial<Record<Pole, number>>) {
   furn.push({ id: 'rack', kind: 'rack', tx: 14, ty: 3, w: 1, h: 1 });
   furn.push({ id: 'printer', kind: 'printer', tx: PRINTER[0], ty: PRINTER[1], w: 1, h: 1 });
   furn.push({ id: 'cooler', kind: 'cooler', tx: 9, ty: 4, w: 1, h: 1 });
-  furn.push({ id: 'easel', kind: 'easel', tx: 20, ty: 6, w: 1, h: 1 });
-  furn.push({ id: 'plant-left', kind: 'plantBig', tx: 1, ty: 7, w: 1, h: 1, seed: 3 });
+  // le chevalet, entre Code et Design, côté couloir
+  furn.push({ id: 'easel', kind: 'easel', tx: 14, ty: 6, w: 1, h: 1 });
+  // la plante de gauche a laissé sa place au pôle Communication : elle est au bord du couloir
+  furn.push({ id: 'plant-left', kind: 'plantBig', tx: 7, ty: 9, w: 1, h: 1, seed: 3 });
   furn.push({ id: 'plant-entry-l', kind: 'plantTall', tx: 8, ty: 14, w: 1, h: 1, seed: 5 });
   furn.push({ id: 'plant-entry-r', kind: 'plantBig', tx: 13, ty: 14, w: 1, h: 1, seed: 9 });
   furn.push({ id: 'plant-relecture', kind: 'plantTall', tx: 14, ty: 12, w: 1, h: 1, seed: 11 });
@@ -108,8 +113,8 @@ function build(places: Partial<Record<Pole, number>>) {
   layoutVersion++;
 }
 
-/** L'imprimante, dans l'îlot Relecture. */
-export const PRINTER: [number, number] = [20, 10];
+/** L'imprimante (le présentoir gris), entre Design et Relecture, côté couloir. */
+export const PRINTER: [number, number] = [14, 9];
 
 let placesKey = '';
 /** Autant de chaises que de places, pôle par pôle. Renvoie vrai si le plan a changé. */

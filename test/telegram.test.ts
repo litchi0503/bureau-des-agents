@@ -28,6 +28,7 @@ test('lecture des réponses : 1A 2B, OK, KO 3 : …, commandes', () => {
 /** Un faux Telegram : getMe, getUpdates (une file de messages), sendMessage (enregistré). */
 function fake(opts: { conflict?: boolean } = {}) {
   const sent: { chat_id: number; text: string }[] = [];
+  const files = new Map<string, Buffer>();
   const queue: unknown[] = [];
   let id = 1;
   const waiting: ((v: unknown[]) => void)[] = [];
@@ -35,26 +36,37 @@ function fake(opts: { conflict?: boolean } = {}) {
     let body = '';
     for await (const c of req) body += c;
     const j = body ? JSON.parse(body) : {};
-    const m = /^\/bot([^/]+)\/(\w+)$/.exec(req.url ?? '');
     const reply = (code: number, o: unknown) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+    // les fichiers (photos) : /file/bot<token>/<chemin>
+    const fm = /^\/file\/bot([^/]+)\/(.+)$/.exec(req.url ?? '');
+    if (fm) { if (fm[1] !== TOKEN || !files.has(fm[2])) { res.writeHead(404).end(); return; } res.writeHead(200).end(files.get(fm[2])); return; }
+    const m = /^\/bot([^/]+)\/(\w+)$/.exec(req.url ?? '');
     if (!m || m[1] !== TOKEN) return reply(401, { ok: false, description: 'Unauthorized' });
     if (m[2] === 'getMe') return reply(200, { ok: true, result: { id: 1, is_bot: true, username: 'BureauTestBot' } });
+    if (m[2] === 'getFile') { const f = files.get(String(j.file_id)); return f ? reply(200, { ok: true, result: { file_id: j.file_id, file_path: String(j.file_id), file_size: f.length } }) : reply(400, { ok: false }); }
     if (m[2] === 'sendMessage') { sent.push({ chat_id: j.chat_id, text: j.text }); return reply(200, { ok: true, result: {} }); }
     if (m[2] === 'getUpdates') {
       if (opts.conflict) return reply(409, { ok: false, description: 'Conflict: terminated by other getUpdates request' });
       const take = () => queue.splice(0).filter((u) => (u as { update_id: number }).update_id >= (j.offset ?? 0));
       const now = take();
       if (now.length) return reply(200, { ok: true, result: now });
-      const t = setTimeout(() => reply(200, { ok: true, result: take() }), 300);
-      waiting.push(() => { clearTimeout(t); reply(200, { ok: true, result: take() }); });
+      let done = false;
+      const t = setTimeout(() => { done = true; reply(200, { ok: true, result: take() }); }, 300);
+      waiting.push(() => { if (done) return; done = true; clearTimeout(t); reply(200, { ok: true, result: take() }); });
       return;
     }
     reply(404, { ok: false });
   });
   const push = (chat: number, text: string, type = 'private') => { queue.push({ update_id: id++, message: { chat: { id: chat, type }, text } }); waiting.splice(0).forEach((w) => w([])); };
-  return new Promise<{ url: string; sent: typeof sent; push: typeof push; close: () => void }>((resolve) => server.listen(0, '127.0.0.1', () => {
+  /** une photo (ou un album : même group) envoyée depuis mon chat */
+  const photo = (chat: number, fileId: string, data: Buffer, caption?: string, group?: string) => {
+    files.set(fileId, data);
+    queue.push({ update_id: id++, message: { chat: { id: chat, type: 'private' }, photo: [{ file_id: 'petit', width: 90, height: 90 }, { file_id: fileId, width: 1280, height: 960 }], ...(caption ? { caption } : {}), ...(group ? { media_group_id: group } : {}) } });
+    waiting.splice(0).forEach((w) => w([]));
+  };
+  return new Promise<{ url: string; sent: typeof sent; push: typeof push; photo: typeof photo; close: () => void }>((resolve) => server.listen(0, '127.0.0.1', () => {
     const a = server.address() as { port: number };
-    resolve({ url: `http://127.0.0.1:${a.port}`, sent, push, close: () => server.close() });
+    resolve({ url: `http://127.0.0.1:${a.port}`, sent, push, photo, close: () => server.close() });
   }));
 }
 
@@ -113,5 +125,35 @@ test('bot déjà lu ailleurs (409) : message clair et arrêt propre', async () =
     await bot.setToken(TOKEN);
     await until(() => !!bot.status().error);
     assert.match(bot.status().error ?? '', /utilisé par un autre programme/);
+  } finally { bot.stop(); tg.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Corrections 6 B14 : une photo, et un album regroupé en un seul message, avec la légende', async () => {
+  const tg = await fake();
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bureau-test-tg-'));
+  const got: { caption: string; n: number; sizes: number[] }[] = [];
+  const bot = new Telegram({
+    onMessage: () => '', onDemande: async () => '', onStatus: () => '', onStop: () => '', onRefresh: async () => '', onStatusChange: () => {}, log: () => {},
+    onPhotos: async (caption, images) => { got.push({ caption, n: images.length, sizes: images.map((i) => Buffer.from(i.data, 'base64').length) }); return 'Image reçue'; },
+  }, path.join(dir, 't.json'), tg.url);
+  try {
+    await bot.setToken(TOKEN);
+    tg.push(4242, '/start');
+    await until(() => bot.status().step === 'test');
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 1)]);
+    tg.photo(4242, 'grande-1', jpg, 'La vitrine');
+    await until(() => got.length === 1);
+    assert.deepEqual(got[0], { caption: 'La vitrine', n: 1, sizes: [204] });
+    tg.photo(4242, 'album-1', jpg, 'Trois vues', 'g1');
+    tg.photo(4242, 'album-2', jpg, undefined, 'g1');
+    tg.photo(4242, 'album-3', jpg, undefined, 'g1');
+    await until(() => got.length === 2, 6000);
+    assert.equal(got[1].n, 3);
+    assert.equal(got[1].caption, 'Trois vues');
+    // une photo d'un autre chat est ignorée
+    tg.photo(999, 'autre', jpg, 'secret');
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(got.length, 2);
+    assert.ok(tg.sent.some((s) => s.text === 'Image reçue'));
   } finally { bot.stop(); tg.close(); rmSync(dir, { recursive: true, force: true }); }
 });

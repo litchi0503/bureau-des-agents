@@ -30,6 +30,8 @@ const TOD_ICON: Record<Tod, string> = { auto: '🕒', day: '☀️', evening: '�
 const TOD_LABEL: Record<Tod, string> = { auto: 'Heure de ton Mac', day: 'Jour', evening: 'Soir', night: 'Nuit' };
 
 export function TopBar() {
+  // sur téléphone, les outils sont repliés derrière « Menu »
+  const [menu, setMenu] = useState(false);
   const mission = useOffice((s) => s.mission);
   const busySince = useOffice((s) => s.busySince);
   const workMs = useOffice((s) => s.workMs);
@@ -37,6 +39,7 @@ export function TopBar() {
   const files = useOffice((s) => s.files.length);
   const plan = useOffice((s) => s.plan);
   const quota = useOffice((s) => s.quota);
+  const memory = useOffice((s) => s.memory);
   const telegram = useOffice((s) => s.telegram);
   const replaying = useOffice((s) => s.replaying);
   const connection = useOffice((s) => s.connection);
@@ -61,7 +64,7 @@ export function TopBar() {
   };
 
   return (
-    <header className="topbar">
+    <header className={`topbar ${menu ? 'menu-open' : ''}`}>
       <div className="brand">
         <Logo />
         <div>
@@ -100,7 +103,9 @@ export function TopBar() {
         </div>
       )}
 
-      <div className="tools">
+      <button className="menu-btn" aria-expanded={menu} aria-controls="topbar-tools" onClick={() => { sfx('click'); setMenu(!menu); }}>{menu ? '✕ Fermer' : '☰ Menu'}</button>
+
+      <div className="tools" id="topbar-tools">
         <span className="energy" title="Ton abonnement Claude : la part déjà utilisée sur 5 heures et sur la semaine (mesurée pendant les missions).">
           <span className="energy-label">Énergie</span>
           {([['5 h', quota?.fiveHour, quota?.resetsAt], ['Sem.', quota?.sevenDay, quota?.sevenDayResetsAt]] as const).map(([name, raw, resetsAt]) => {
@@ -115,6 +120,14 @@ export function TopBar() {
             );
           })}
         </span>
+        {memory && memory.pct !== null && (
+          <span className={`energy mem ${memory.paused ? 'paused' : memory.pct >= memory.cap - 5 ? 'warn' : ''}`} title={memory.paused ? `Pause mémoire : ${Math.round(memory.pct)} % utilisés. L’équipe reprend sous 70 %.` : `La mémoire de l’ordinateur : ${Math.round(memory.pct)} % utilisés (pause au-delà de ${memory.cap} %).`}>
+            <span className="energy-label">Mémoire
+              <span className="energy-bar"><i style={{ width: `${Math.min(100, Math.max(3, memory.pct))}%` }} /></span>
+              {memory.paused ? 'Pause' : `${Math.round(memory.pct)} %`}
+            </span>
+          </span>
+        )}
         <button className="icon-btn txt" title="Projets : travailler dans un dossier existant" onClick={() => { sfx('open'); useOffice.setState({ modal: { kind: 'projects' } }); }}>📂<span> Projets</span></button>
         <button className={`icon-btn ${telegram?.linked ? 'on' : ''}`} title={telegram?.linked ? 'Telegram : relié' : 'Telegram : non relié (clique pour relier Max à ton téléphone)'} aria-label="Telegram" onClick={() => { sfx('open'); useOffice.setState({ modal: { kind: 'telegram' } }); }}>
           <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M21 4 3 11l6 2 2 6 3-4 5 4z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" /><path d="m9 13 8-6" fill="none" stroke="currentColor" strokeWidth="2" /></svg>

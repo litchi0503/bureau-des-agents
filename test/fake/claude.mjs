@@ -5,11 +5,15 @@
 //   - à chaque message, il répond « Reçu : … » et rappelle le premier message de la séance ;
 //   - « QUESTION » dans le message : il finit par une question (« Chef, j'ai 1 question… ») ;
 //   - « SILENCE » : il ne répond pas (une demande qui travaille encore).
+//   - « AGENT » : il confie le « Lot A » au pôle Code, dont l'agent lance « npm test » et ne finit pas ; « PLANTE » : l'agent plante ;
+//     à la fin d'une pause café (séance qui a commencé par « AGENT ») : il confie à nouveau le « Lot A » à un autre agent.
 //   - FAKE_QUOTA=0.42 : la petite requête de mesure renvoie un rate_limit_event (5 h à 42 %) ;
 //   - FAKE_CONTEXT=200000 : la taille de contexte annoncée dans l'usage de ses réponses ;
-//   - FAKE_ARGS_FILE=<fichier> : il y note ses arguments (une ligne JSON par lancement).
+//   - FAKE_ARGS_FILE=<fichier> : il y note ses arguments (une ligne JSON par lancement) ;
+//   - « ETAPE » dans le message (ou la demande du bureau d'écrire etat.md) : il écrit etat.md dans son dossier et finit
+//     son tour par « [Étape terminée] » ; une séance neuve (« [Nouvelle séance] ») n'annonce jamais FAKE_CONTEXT.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 
@@ -50,9 +54,37 @@ if (opt('--input-format') !== 'stream-json') {
     const text = (m.message?.content ?? []).map((c) => c.text ?? '').join('');
     past.push(text);
     appendFileSync(file, JSON.stringify({ text }) + '\n');
-    if (text.includes('SILENCE')) return; // il « travaille » sans fin (pour couper le bureau en pleine demande)
-    const reply = `Reçu : ${text.slice(-60)}. Je me souviens de ta première demande : « ${past[0].slice(0, 80)} ».${text.includes('QUESTION') ? ' Chef, j’ai 1 question : 1) A) oui B) non (je te conseille A) ?' : ''}`;
-    const usage = process.env.FAKE_CONTEXT ? { input_tokens: 0, cache_read_input_tokens: Number(process.env.FAKE_CONTEXT), output_tokens: 10 } : undefined;
+    // « CARNET:<étape> » : il change l'étape de la demande dans le carnet du bureau (outil Edit, comme Max)
+    const carnetStep = /CARNET:(\S+)/.exec(text)?.[1];
+    const carnet = /Le carnet des demandes est (\S+carnet\.md)/.exec(opt('--append-system-prompt') ?? '')?.[1];
+    if (carnetStep && carnet && existsSync(carnet) && !text.includes('[Nouvelle séance]')) {
+      const id = `toolu_${randomUUID()}`;
+      out({ type: 'assistant', message: { id: `msg_${randomUUID()}`, model: 'claude-haiku-5-5', role: 'assistant', content: [{ type: 'tool_use', id, name: 'Edit', input: { file_path: carnet, old_string: 'Questions', new_string: carnetStep } }] } });
+      writeFileSync(carnet, readFileSync(carnet, 'utf8').replace(/\| Questions \|/, `| ${carnetStep} |`));
+      out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } });
+    }
+    // « AGENT » : il confie le « Lot A » au pôle Code ; l'agent lance une commande et travaille sans fin.
+    // « PLANTE » : en plus, l'agent plante (task_notification failed) et Max finit son tour.
+    if (/\bAGENT\b|PLANTE/.test(text) || (text.includes('La pause café est finie') && /\bAGENT\b/.test(past[0]))) {
+      const agent = `toolu_${randomUUID()}`;
+      out({ type: 'assistant', message: { id: `msg_${randomUUID()}`, model: 'claude-haiku-5-5', role: 'assistant', content: [{ type: 'tool_use', id: agent, name: 'Agent', input: { subagent_type: 'developpeur', description: 'Lot A : page contact', prompt: 'Fais le lot A : la page contact.' } }] } });
+      out({ type: 'system', subtype: 'task_started', task_id: `t_${agent}`, tool_use_id: agent });
+      out({ type: 'assistant', parent_tool_use_id: agent, message: { id: `msg_${randomUUID()}`, model: 'claude-haiku-5-5', role: 'assistant', content: [{ type: 'tool_use', id: `toolu_${randomUUID()}`, name: 'Bash', input: { command: 'npm test' } }] } });
+      if (text.includes('PLANTE')) {
+        out({ type: 'system', subtype: 'task_notification', task_id: `t_${agent}`, tool_use_id: agent, status: 'failed' });
+        out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: agent, is_error: true, content: 'Agent failed' }] } });
+        out({ type: 'assistant', message: { id: `msg_${randomUUID()}`, model: 'claude-haiku-5-5', role: 'assistant', content: [{ type: 'text', text: 'L’agent a planté.' }] } });
+        out({ type: 'result', subtype: 'success', is_error: false, result: 'L’agent a planté.', duration_ms: 5 });
+      }
+      return;
+    }
+    if (text.includes('SILENCE') && !text.includes('[Nouvelle séance]')) return; // il « travaille » sans fin (pour couper le bureau en pleine demande)
+    const step = !text.includes('[Nouvelle séance]') && (text.includes('ETAPE') || (text.includes('[Message du bureau]') && text.includes('écris etat.md')));
+    // dans un projet, etat.md va dans le dossier de la demande (donné dans les consignes), sinon dans son dossier
+    const deliver = /dossier de la demande : (.+?) \(les notes/.exec(opt('--append-system-prompt') ?? '')?.[1] ?? process.cwd();
+    if (step) writeFileSync(path.join(deliver, 'etat.md'), `# État\n- Étape faite (ETAT-OK ${past.length})\n`);
+    const reply = `Reçu : ${text.slice(-60)}. Je me souviens de ta première demande : « ${past[0].slice(0, 80)} ».${text.includes('QUESTION') ? ' Chef, j’ai 1 question : 1) A) oui B) non (je te conseille A) ?' : ''}${step ? '\n[Étape terminée]' : ''}`;
+    const usage = process.env.FAKE_CONTEXT && !past[0].includes('[Nouvelle séance]') ? { input_tokens: 0, cache_read_input_tokens: Number(process.env.FAKE_CONTEXT), output_tokens: 10 } : undefined;
     // comme Claude Code : un échange peut arriver en plusieurs messages (même id, même usage)
     const msg = { id: `msg_${randomUUID()}`, model: 'claude-haiku-5-5', role: 'assistant', content: [{ type: 'text', text: reply }], ...(usage ? { usage } : {}) };
     out({ type: 'assistant', message: msg });

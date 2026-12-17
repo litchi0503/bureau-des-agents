@@ -66,6 +66,8 @@ export function replyForMax(r: Reply): string | null {
 export interface TelegramHooks {
   /** une réponse ou un message pour Max (et ce que tu as écrit, déjà lu) */
   onMessage: (text: string, reply: Reply) => Promise<string | void> | string | void;
+  /** une ou plusieurs photos (un album arrive en une fois), avec la légende du premier message */
+  onPhotos?: (caption: string, images: { type: string; data: string; caption: string }[]) => Promise<string | void>;
   /** /demande <projet> <texte> */
   onDemande: (project: string, text: string) => Promise<string>;
   onStatus: () => string;
@@ -194,8 +196,45 @@ export class Telegram {
     }
   }
 
+  /** Les albums de photos : Telegram envoie une photo par message ; on les regroupe (même media_group_id). */
+  private albums = new Map<string, { caption: string; images: { type: string; data: string; caption: string }[]; timer: ReturnType<typeof setTimeout> }>();
+
+  /** Télécharge la plus grande taille d'une photo (20 Mo au plus côté Telegram ; le bureau en garde 15). */
+  private async download(fileId: string): Promise<Buffer | null> {
+    const r = await this.call('getFile', { file_id: fileId });
+    const p = r.ok ? String(r.result?.file_path ?? '') : '';
+    if (!p || Number(r.result?.file_size ?? 0) > 15 * 1024 * 1024) return null;
+    try {
+      const res = await fetch(`${this.api}/file/bot${this.secret?.token ?? ''}/${p}`);
+      if (!res.ok) return null;
+      return Buffer.from(await res.arrayBuffer());
+    } catch { return null; }
+  }
+
+  private async onPhoto(msg: any) {
+    const sizes = Array.isArray(msg.photo) ? msg.photo : [];
+    const doc = msg.document && /^image\/(jpeg|png|webp)$/.test(String(msg.document.mime_type ?? '')) ? msg.document : null;
+    const fileId = doc ? doc.file_id : sizes[sizes.length - 1]?.file_id;
+    const caption = typeof msg.caption === 'string' ? msg.caption : '';
+    const buf = fileId ? await this.download(String(fileId)) : null;
+    if (!buf) { await this.send('Je n’ai pas pu récupérer cette image (15 Mo au plus, JPEG, PNG ou WebP).'); return; }
+    const img = { type: doc ? String(doc.mime_type) : 'image/jpeg', data: buf.toString('base64'), caption };
+    const group = msg.media_group_id ? String(msg.media_group_id) : '';
+    const flush = async (caption: string, images: typeof img[]) => {
+      const answer = await Promise.resolve(this.hooks.onPhotos?.(caption, images)).catch((e) => html(e instanceof Error ? e.message : String(e)));
+      if (answer) await this.send(answer);
+    };
+    if (!group) { await flush(caption, [img]); return; }
+    const a = this.albums.get(group);
+    if (a) { clearTimeout(a.timer); a.images.push(img); if (caption && !a.caption) a.caption = caption; }
+    const cur = a ?? { caption, images: [img], timer: setTimeout(() => {}, 0) };
+    cur.timer = setTimeout(() => { this.albums.delete(group); void flush(cur.caption, cur.images); }, 1500);
+    this.albums.set(group, cur);
+  }
+
   private async onUpdate(u: any) {
     const msg = u.message;
+    if (msg?.chat?.id && this.secret?.chatId && Number(msg.chat.id) === this.secret.chatId && (Array.isArray(msg.photo) || msg.document)) { await this.onPhoto(msg); return; }
     if (!msg?.chat?.id || typeof msg.text !== 'string') return;
     const s = this.secret!;
     const chat = Number(msg.chat.id);

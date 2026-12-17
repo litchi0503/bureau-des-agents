@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { jukebox } from './audio/music.ts';
 import { sfx } from './audio/sfx.ts';
 import { applySound } from './audio/sound.ts';
-import { savePref, useOffice, type Tod } from './state/store.ts';
+import { useNarrow } from './ui/RequestPanel.tsx';
+import { guardedClose, savePref, useOffice, type Tod } from './state/store.ts';
 import { AskBar, Dialog } from './ui/Dialog.tsx';
 import { FinalCard, History, ResumeFailed, ResumeWarn, Toasts, Viewer } from './ui/Modals.tsx';
 import { SettingsPanel } from './ui/Settings.tsx';
@@ -15,6 +16,7 @@ import { party } from './ui/interact.ts';
 import { Rooms } from './ui/Rooms.tsx';
 import { startTour, stopTour } from './ui/tour.ts';
 import { TopBar } from './ui/TopBar.tsx';
+import { Banners } from './ui/Banners.tsx';
 
 const KONAMI = ['arrowup', 'arrowup', 'arrowdown', 'arrowdown', 'arrowleft', 'arrowright', 'arrowleft', 'arrowright', 'b', 'a'];
 
@@ -47,6 +49,7 @@ function ExitFilming() {
 export function App() {
   const vertical = useOffice((s) => s.vertical || s.portrait);
   const filming = useOffice((s) => s.filming);
+  const narrow = useNarrow();
 
   // sur un écran en hauteur (téléphone), la mise en page verticale s'impose
   useEffect(() => {
@@ -69,7 +72,7 @@ export function App() {
       if (k === 'escape') {
         if (s.tour) { stopTour(); return; }
         if (s.modal || s.viewer || s.historyOpen || s.settingsOpen || s.showFinal) {
-          useOffice.setState({ modal: null, viewer: null, historyOpen: false, settingsOpen: false, showFinal: false });
+          guardedClose(() => useOffice.setState({ modal: null, viewer: null, historyOpen: false, settingsOpen: false, showFinal: false }));
           return;
         }
         if (s.filming) useOffice.setState({ filming: false });
@@ -89,17 +92,18 @@ export function App() {
   }, []);
 
   return (
-    <div className={`app ${vertical ? 'vertical' : ''} ${filming ? 'filming' : ''}`}>
+    <div className={`app ${vertical ? 'vertical' : ''} ${filming ? 'filming' : ''} ${narrow && !filming ? 'narrow' : ''}`}>
       <div className="frame">
         <TopBar />
+        <Banners />
         <div className="main">
           <div className="stage">
             <Office />
-            {vertical && <Strips />}
+            {vertical && !(narrow && !filming) && <Strips />}
             <AskBar />
             <FinalCard />
           </div>
-          {!vertical && !filming && <Panel />}
+          {!filming && (!vertical || narrow) && <Panel />}
         </div>
         <Dialog />
       </div>

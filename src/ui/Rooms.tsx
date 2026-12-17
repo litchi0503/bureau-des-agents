@@ -6,14 +6,15 @@ import { POLES, ROLE_TOOLS, ROLES, TOOL_INFO } from '../../shared/activity.ts';
 import { effortLabel, modelLabel } from '../../shared/settings.ts';
 import type { HistLine } from '../../shared/protocol.ts';
 import { CONTEXT_ALERT, shortTokens } from '../../shared/usage.ts';
-import { PASTILLE } from './pastille.ts';
+import { blockedLong, PASTILLE } from './pastille.ts';
 import { CarnetRoom, ProjectsRoom } from './Projects.tsx';
 import { TelegramRoom } from './Telegram.tsx';
 import type { PlanItem, Role } from '../../shared/protocol.ts';
 import { jukebox, TRACKS } from '../audio/music.ts';
 import { sfx } from '../audio/sfx.ts';
 import { world } from '../engine/instance.ts';
-import { savePref, teamList, useOffice, type ActView, type Tod } from '../state/store.ts';
+import { ConversationView } from './Conversation.tsx';
+import { guardedClose, savePref, teamList, useOffice, type ActView, type AgentView, type Tod } from '../state/store.ts';
 import { useShallow } from 'zustand/react/shallow';
 import { fileIcon, fmtClock, fmtDate, fmtDuration, fmtSize, plural, readable, tilde } from './format.ts';
 import { party } from './interact.ts';
@@ -26,7 +27,7 @@ const ICON: Record<string, string> = {
 };
 
 function Shell({ title, sub, wide, children, onClose }: { title: React.ReactNode; sub?: React.ReactNode; wide?: boolean; children: React.ReactNode; onClose?: () => void }) {
-  const close = onClose ?? (() => useOffice.setState({ modal: null }));
+  const close = () => guardedClose(onClose ?? (() => useOffice.setState({ modal: null })));
   return (
     <div className="modal-back" onClick={close}>
       <div className={`modal room ${wide ? 'wide' : ''}`} onClick={(e) => e.stopPropagation()}>
@@ -41,6 +42,19 @@ function Shell({ title, sub, wide, children, onClose }: { title: React.ReactNode
 }
 
 /** Les fenêtres du bureau (une seule ouverte à la fois). */
+/** L'état d'un agent dans un tableau : rendu, en pause, interrompu, repris par un autre (lien vers sa fiche), pas fini. */
+function WhoState({ a, live }: { a: AgentView; live?: boolean }) {
+  if (a.replacedBy) {
+    const by = a.replacedBy;
+    const open = (e: { stopPropagation: () => void }) => { e.stopPropagation(); sfx('open'); useOffice.setState({ modal: { kind: 'agent', id: by.id } }); };
+    return <span className="who-link" role="link" tabIndex={0} onClick={open} onKeyDown={(e) => { if (e.key === 'Enter') open(e); }}>⏸ repris par {by.name}</span>;
+  }
+  if (a.status === 'done') return <>✓ rapport rendu</>;
+  if (a.status === 'reporting') return <>📄 rend son rapport</>;
+  if (a.status === 'failed') return <>{a.end === 'memory' ? '🧠 pause mémoire' : a.end === 'paused' ? '☕ pause café' : a.end === 'interrupted' ? '⏸ interrompu' : '✕ pas fini'}</>;
+  return <>{live && a.act ? a.act.label : '… au travail'}</>;
+}
+
 export function Rooms() {
   const modal = useOffice((s) => s.modal);
   if (!modal) return null;
@@ -56,6 +70,7 @@ export function Rooms() {
     case 'projects': return <ProjectsRoom id={modal.id} />;
     case 'carnet': return <CarnetRoom projectId={modal.projectId} />;
     case 'telegram': return <TelegramRoom />;
+    case 'conversation': return <Shell title="💬 Conversation" sub={modal.title ? `Demande : ${modal.title}` : undefined} wide><ConversationView missionId={modal.missionId} /></Shell>;
   }
 }
 
@@ -71,6 +86,24 @@ const LINE_COLOR: Record<HistLine['type'], string> = {
   action: '#7CF0B4', rapport: '#7CF0B4', message: '#c9c9d2', erreur: '#ff6b6b', état: '#4FB3FF', mission: '#9aa3b5', note: '#ffb27a', modèle: '#c4b5fd',
 };
 
+/** Une ligne du journal ; coupée par « … », un clic l'ouvre en entier, avec « Copier ». */
+function JournalLine({ l }: { l: HistLine }) {
+  const [open, setOpen] = useState(false);
+  const text = tidy(l.full ?? l.detail);
+  const cut = !!l.full || /…$/.test(l.detail);
+  return (
+    <li className={cut ? 'cut' : ''}>
+      <time>{new Date(l.at).toLocaleTimeString('fr-FR')}</time>
+      <i style={{ background: LINE_COLOR[l.type] }} aria-hidden="true" />
+      <span className={l.type === 'erreur' ? 'err' : ''}>
+        {cut && !open ? <button className="linkish" title="Voir la ligne entière" onClick={() => setOpen(true)}>{tidy(l.detail)}</button> : open ? text : tidy(l.detail)}
+        {l.model ? <small> · {l.model}</small> : null}
+        {open && <span className="line-tools"><button className="btn small" onClick={() => { void navigator.clipboard?.writeText(text); sfx('click'); }}>Copier</button> <button className="btn small" onClick={() => setOpen(false)}>Réduire</button></span>}
+      </span>
+    </li>
+  );
+}
+
 function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
   const mission = useOffice((s) => s.mission);
   const missionId = mid ?? mission?.id ?? '';
@@ -85,17 +118,24 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
   const connection = useOffice((s) => s.connection);
   const replaying = useOffice((s) => s.replaying);
   const working = useOffice((s) => s.busySince !== null);
-  const [tab, setTab] = useState<'log' | 'brief' | 'report' | 'files'>('log');
+  const [tab, setTab] = useState<'log' | 'brief' | 'report' | 'files' | 'conv'>('log');
   const [filter, setFilter] = useState('all');
   const now = useNow(1000);
-  // le journal vient du serveur (l'historique sur disque) ; tant que l'agent travaille, on le relit de temps en temps
+  // le journal vient du serveur (l'historique sur disque) : les 200 derniers événements, « Plus ancien » en ajoute 200 ;
+  // tant que l'agent travaille, on le relit de temps en temps ; sans réponse au bout de 10 s : un message et « Réessayer »
+  const [limit, setLimit] = useState(200);
+  const [askedAt, setAskedAt] = useState(0);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     if (connection !== 'live' || replaying || !missionId) return;
-    send({ t: 'agent_log', missionId, who: id });
+    const ask = () => send({ t: 'agent_log', missionId, who: id, limit });
+    setAskedAt(Date.now());
+    ask();
     if (!working) return;
-    const t = setInterval(() => send({ t: 'agent_log', missionId, who: id }), 4000);
+    const t = setInterval(ask, 4000);
     return () => clearInterval(t);
-  }, [connection, replaying, missionId, id, working, send]);
+  }, [connection, replaying, missionId, id, working, send, limit, retry]);
+  const late = !log && askedAt > 0 && now - askedAt > 10_000;
   const entry = log?.entry ?? null;
   const isChef = id === 'chef';
   const role: Role = isChef ? 'chef' : live?.role ?? entry?.role ?? 'renfort';
@@ -124,6 +164,8 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
   const total = segs.reduce((a, x) => a + x.w, 0) || 1;
   const canRelaunch = !isChef && crashed && !replaying && connection === 'live' && mission?.id === missionId;
   const acts = isChef ? chef.acts : live?.acts ?? [];
+  const blocked = track?.state === 'blocked' && mission?.id === missionId;
+  const ask = useOffice((s) => Object.values(s.asks).find((a) => a.who === id));
   return (
     <Shell title={<>{info.icon} {isChef ? 'Max · chef' : `${info.label} · poste ${post}`} <span className="muted">· {name}</span></>} sub={task ? `Demande : ${task}` : undefined} wide>
       {crashed && (
@@ -135,6 +177,21 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
           </div>
           <button className="btn small" onClick={() => { setTab('log'); setFilter('err'); }}>Voir le journal</button>
           {canRelaunch && <button className="btn small primary" onClick={() => { sfx('click'); send({ t: 'relaunch', who: id }); }}>Relancer</button>}
+        </div>
+      )}
+      {blocked && track && (
+        <div className="block-banner" role="status">
+          <i aria-hidden="true" />
+          <div>
+            <b>Bloqué</b>
+            <span>{tidy(blockedLong(track, now))}</span>
+          </div>
+          {track.cause === 'permission' && ask && !replaying && <>
+            <button className="btn small primary" onClick={() => { sfx('click'); send({ t: 'answer', requestId: ask.requestId, allow: true, scope: 'once' }); }}>Autoriser</button>
+            <button className="btn small" onClick={() => { sfx('click'); send({ t: 'answer', requestId: ask.requestId, allow: false }); }}>Refuser</button>
+          </>}
+          {track.cause === 'process' && !replaying && <button className="btn small primary" onClick={() => { sfx('click'); send({ t: 'resume', missionId }); }}>Reprendre</button>}
+          {track.cause === 'command' && <button className="btn small" onClick={() => { setTab('log'); setFilter('all'); }}>Voir le journal</button>}
         </div>
       )}
       <div className="agent-facts">
@@ -150,7 +207,7 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
         <div className="frise-wrap">
           <span className="k">Frise des états</span>
           <div className="frise" role="img" aria-label={segs.map((x) => PASTILLE[x.state].label).join(', ')}>
-            {segs.map((x, i) => <span key={i} title={PASTILLE[x.state].label} style={{ flex: x.w / total, background: PASTILLE[x.state].color }} />)}
+            {segs.map((x, i) => <span key={i} title={x.state === 'blocked' && i === segs.length - 1 && track ? `Bloqué : ${tidy(blockedLong(track, now))}` : PASTILLE[x.state].label} style={{ flex: x.w / total, background: PASTILLE[x.state].color }} />)}
           </div>
         </div>
       )}
@@ -159,26 +216,31 @@ function AgentRoom({ id, missionId: mid }: { id: string; missionId?: string }) {
         <button className={tab === 'brief' ? 'on' : ''} onClick={() => setTab('brief')}>{isChef ? 'Ta demande' : 'Mission de Max'}</button>
         <button className={tab === 'report' ? 'on' : ''} onClick={() => setTab('report')}>Rapport</button>
         <button className={tab === 'files' ? 'on' : ''} onClick={() => setTab('files')}>Fichiers{files.length ? ` (${files.length})` : ''}</button>
+        {isChef && missionId && <button className={tab === 'conv' ? 'on' : ''} onClick={() => setTab('conv')}>Conversation</button>}
       </nav>
       {tab === 'log' && (
         <>
           <div className="chips">{FILTERS.map(([k, l]) => <button key={k} className={`chip ${filter === k ? 'on' : ''}`} onClick={() => setFilter(k)}>{l}</button>)}</div>
           {connection !== 'live' || replaying ? (acts.length ? <ActList acts={acts} /> : <p className="muted small">Le journal complet vit sur ton ordinateur (lance le bureau avec Claude Code).</p>)
+            : log?.error || late ? (
+              <div className="log-error" role="alert">
+                <p>{log?.error ? `Le journal n’a pas pu être chargé : ${log.error}` : 'Le journal ne répond pas (10 s sans réponse du bureau).'}</p>
+                <button className="btn" onClick={() => { useOffice.setState((s) => { const x = { ...s.agentLogs }; delete x[`${missionId}|${id}`]; return { agentLogs: x }; }); setRetry((r) => r + 1); }}>Réessayer</button>
+              </div>
+            )
             : !log ? <p className="muted small">Chargement…</p>
               : !lines.length ? <p className="muted small">Rien à montrer pour ce filtre.</p>
                 : (
-                  <ol className="journal">
-                    {lines.slice(0, 300).map((l, i) => (
-                      <li key={i}>
-                        <time>{new Date(l.at).toLocaleTimeString('fr-FR')}</time>
-                        <i style={{ background: LINE_COLOR[l.type] }} aria-hidden="true" />
-                        <span className={l.type === 'erreur' ? 'err' : ''}>{tidy(l.detail)}{l.model ? <small> · {l.model}</small> : null}</span>
-                      </li>
-                    ))}
-                  </ol>
+                  <>
+                    <ol className="journal">
+                      {lines.map((l, i) => <JournalLine key={i} l={l} />)}
+                    </ol>
+                    {(log.total ?? 0) > log.lines.length && <button className="btn small more" onClick={() => setLimit((n) => n + 200)}>Plus ancien ({log.total! - log.lines.length} de plus)</button>}
+                  </>
                 )}
         </>
       )}
+      {tab === 'conv' && missionId && <ConversationView missionId={missionId} />}
       {tab === 'brief' && <p className="brief">{prompt ? tidy(prompt) : '—'}</p>}
       {tab === 'report' && (html ? <div className="md report" dangerouslySetInnerHTML={{ __html: html }} /> : <p className="muted small">Pas encore de rapport.</p>)}
       {tab === 'files' && (files.length && mission ? <FileActions files={files} missionId={mission.id} disabled={replaying} send={send} /> : <p className="muted small">Aucun fichier rangé par {name}.</p>)}
@@ -245,7 +307,7 @@ function BoardRoom() {
                 <Avatar role={a.role} size={26} />
                 <b>{a.name}</b>
                 <span className="who-task">{a.task}</span>
-                <span className="who-state">{a.status === 'done' ? '✓ rapport rendu' : a.status === 'failed' ? '✕ pas fini' : a.status === 'reporting' ? '📄 rend son rapport' : '… au travail'}</span>
+                <span className="who-state"><WhoState a={a} /></span>
               </button>
             ))}
           </div>
@@ -395,7 +457,7 @@ function TeamRoom({ role }: { role?: Role }) {
               <Avatar role={a.role} size={26} />
               <b>{a.name}</b>
               <span className="who-task">{ROLES[a.role].icon} {a.task}</span>
-              <span className="who-state">{a.status === 'done' ? '✓ rapport rendu' : a.status === 'failed' ? '✕ pas fini' : a.act ? a.act.label : '… au travail'}</span>
+              <span className="who-state"><WhoState a={a} live /></span>
             </button>
           ))}
         </div>
@@ -441,7 +503,7 @@ function TeamHistory() {
               <Avatar role={e.role} size={22} />
               <b>{e.name}</b>
               <span>{ROLES[e.role]?.label} · {e.task}<small>{e.missionTitle} · {fmtDate(e.at)}{e.model ? ` · ${modelLabel(e.model)}` : ''}{e.switched ? ` (bascule ${e.switched})` : ''}</small></span>
-              <em className={`st-${e.status}`}>{e.status === 'done' ? '✓ Terminé' : e.status === 'crashed' ? '✕ Planté' : e.status === 'interrupted' ? '⏸ Interrompu' : '… en cours'}{e.ms ? ` · ${fmtDuration(e.ms)}` : ''}</em>
+              <em className={`st-${e.status}`}>{e.replacedBy ? `⏸ Repris par ${e.replacedBy.name}` : e.status === 'done' ? '✓ Terminé' : e.status === 'crashed' ? '✕ Planté' : e.status === 'interrupted' ? '⏸ Interrompu' : e.status === 'paused' ? '☕ Mis en pause' : '… en cours'}{e.ms ? ` · ${fmtDuration(e.ms)}` : ''}</em>
             </button>
           ))}
           <div className="row pager">

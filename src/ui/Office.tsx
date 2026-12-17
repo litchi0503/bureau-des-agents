@@ -10,7 +10,7 @@ import { interact } from './interact.ts';
 import { H, W } from '../engine/layout.ts';
 import { sfx } from '../audio/sfx.ts';
 import { useOffice, type AskView } from '../state/store.ts';
-import { pastilleOf } from './pastille.ts';
+import { blockedShort, chefDoing, pastilleOf } from './pastille.ts';
 import { RefreshButton } from './Refresh.tsx';
 
 const ICON: Record<ActKind, string> = {
@@ -163,8 +163,36 @@ export function Office() {
     wrap.current.style.cursor = 'pointer';
   };
   const onLeave = () => { if (tip.current) tip.current.style.opacity = '0'; hover.current = null; };
+  // Sur un écran tactile, pas de survol : un appui long montre l'infobulle (sans ouvrir la fenêtre)
+  const press = useRef<{ t: number; x: number; y: number; shown: boolean } | null>(null);
+  const onDown = (e: React.PointerEvent) => {
+    if (e.pointerType !== 'touch' || (e.target as HTMLElement).closest('.bubble.ask, .pastille')) return;
+    const at = { clientX: e.clientX, clientY: e.clientY };
+    const p = { t: 0, x: e.clientX, y: e.clientY, shown: false };
+    p.t = window.setTimeout(() => {
+      const h = hitAt(world, toWorld(at).x, toWorld(at).y);
+      const el = tip.current;
+      if (!h || !el || !wrap.current) return;
+      p.shown = true;
+      const r = wrap.current.getBoundingClientRect();
+      el.textContent = h.label;
+      el.style.opacity = '1';
+      el.style.transform = `translate(${Math.round(Math.min(at.clientX - r.left, r.width - 180))}px, ${Math.round(Math.max(0, at.clientY - r.top - 44))}px)`;
+      setTimeout(() => { if (tip.current) tip.current.style.opacity = '0'; }, 2500);
+    }, 500);
+    press.current = p;
+  };
+  const onUp = (e: React.PointerEvent) => {
+    const p = press.current;
+    if (!p) return;
+    if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > 12 || e.type === 'pointercancel') { clearTimeout(p.t); press.current = null; return; }
+    clearTimeout(p.t);
+    if (!p.shown) press.current = null;
+  };
   const onClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('.bubble.ask, .pastille')) return;
+    // l'appui long a montré l'infobulle : ce n'est pas un clic
+    if (press.current?.shown) { press.current = null; return; }
     const p = toWorld(e);
     const h = hitAt(world, p.x, p.y);
     if (h) interact(h);
@@ -177,7 +205,7 @@ export function Office() {
   };
 
   return (
-    <div className="office" ref={wrap} onPointerMove={onMove} onPointerLeave={onLeave} onClick={onClick} onWheel={onWheel} onDoubleClick={() => camera.wide(4)}>
+    <div className="office" ref={wrap} onPointerMove={(e) => { if (press.current && Math.hypot(e.clientX - press.current.x, e.clientY - press.current.y) > 12) { clearTimeout(press.current.t); press.current = null; } if (e.pointerType !== 'touch') onMove(e); }} onPointerLeave={onLeave} onPointerDown={onDown} onPointerUp={onUp} onPointerCancel={onUp} onContextMenu={(e) => { if (press.current) e.preventDefault(); }} onClick={onClick} onWheel={onWheel} onDoubleClick={() => camera.wide(4)}>
       <div className="office-frame" style={{ width: W * scale, height: H * scale }}>
         <div className="office-stage" ref={stage} style={{ width: W * scale, height: H * scale, ['--s' as string]: scale }}>
           <canvas ref={canvas} className="office-canvas" style={{ width: W * scale, height: H * scale }} />
@@ -225,7 +253,8 @@ function Bubbles() {
   const chef = useOffice((s) => s.chef);
   const asks = useOffice((s) => s.asks);
   const busy = useOffice((s) => s.busySince !== null);
-  const order = useOffice((s) => s.order);
+  // la bulle de Max relit l'état du store (agents attendus, vérification, blocage) : on suit ce qui la change
+  useOffice((s) => s.order); useOffice((s) => s.check); useOffice((s) => s.track.chef);
   const filming = useOffice((s) => s.filming);
   const vertical = useOffice((s) => s.vertical || s.portrait);
   const pause = useOffice((s) => s.pause);
@@ -271,12 +300,14 @@ function Bubbles() {
       return { ...base, mode: filming ? 'full' : 'pause', text: `Pause café : reprise vers ${new Date(pause.resumeAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`, icon: '☕' };
     }
     if (isChef) {
-      const working = order.filter((k) => agents[k]?.status === 'working' || agents[k]?.status === 'reporting').length;
+      const st = useOffice.getState();
+      const t = st.track.chef;
+      if (t?.state === 'blocked') return { ...base, mode: 'full', text: `Bloqué : ${blockedShort(t, now)}`, icon: '⚠' };
+      const doing = chefDoing(st, now);
       if (chef.typing) return { ...base, mode: 'full', text: lastSentence(chef.typing, 70) };
       if (chef.say && now - chef.sayAt < 6000) return { ...base, mode: 'full', text: firstSentence(chef.say, 70) };
       if (chef.act && now - chef.act.at < 5000) return { ...base, mode: 'full', text: short(chef.act.label), icon: ICON[chef.act.kind] };
-      if (busy && working > 0) return { ...base, mode: 'full', text: `J’attends l’équipe : ${order.length - working} rapport${order.length - working > 1 ? 's' : ''} sur ${order.length}`, icon: '⏳' };
-      if (busy) return { ...base, mode: 'full', text: '…' };
+      if (busy) return { ...base, mode: 'full', text: doing, icon: doing.startsWith('J’attends') ? '⏳' : undefined };
       return { ...base, mode: filming ? 'none' : 'tag' };
     }
     if (!a || !actor) return { ...base, mode: 'none' };

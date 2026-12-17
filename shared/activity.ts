@@ -19,11 +19,12 @@ export const ROLES: Record<Role, RoleInfo> = {
   code: { label: 'Code', icon: '💻', color: '#3DDC97', type: 'developpeur', what: 'Le développement : code, sites, scripts, tests.' },
   relecture: { label: 'Relecture', icon: '🔍', color: '#FFC93D', type: 'relecteur', what: 'Lint, tests, comparaison avec la maquette : relève les écarts, sans toucher au code.' },
   redaction: { label: 'Rédaction', icon: '✍️', color: '#A98BFF', type: 'redacteur', what: 'Cahier des charges, docs et textes.' },
+  communication: { label: 'Communication', icon: '📣', color: '#FF7A59', type: 'communicant', what: 'Posts Instagram, Facebook et LinkedIn, campagnes de pub, textes et structure du site vitrine, calendrier éditorial.' },
   renfort: { label: 'Renfort', icon: '🤖', color: '#9AA3B5', type: '', what: 'Un coup de main sur une tâche à part.' },
 };
 
 /** Les pôles, dans l'ordre des réglages. */
-export const POLES: Pole[] = ['chef', 'recherche', 'design', 'code', 'relecture', 'redaction'];
+export const POLES: Pole[] = ['chef', 'recherche', 'design', 'code', 'relecture', 'redaction', 'communication'];
 
 /** Le rôle d'un ancien enregistrement : « analyse » (l'ancien métier) est rangé dans Recherche. */
 export function normRole(r: unknown): Role {
@@ -40,6 +41,7 @@ export const ROLE_TOOLS: Record<Role, string[]> = {
   // Write seulement pour son fichier de revue, Bash seulement pour vérifier (le serveur y veille : server/hook.ts)
   relecture: ['Read', 'Grep', 'Glob', 'Bash', 'Write'],
   redaction: ['Read', 'Write', 'Edit', 'Glob'],
+  communication: ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch'],
   renfort: [],
 };
 
@@ -65,6 +67,7 @@ export const NAMES: Record<Role, string[]> = {
   design: ['Frida', 'Coco', 'Henri', 'Sonia', 'Saul'],
   relecture: ['Marie', 'Blaise', 'Émilie', 'Gaspard', 'Edsger'],
   redaction: ['Colette', 'Victor', 'Simone', 'Jules', 'George'],
+  communication: ['Olympe', 'Gustave', 'Louise', 'Marcel', 'Agathe', 'Félix'],
   renfort: ['Bob', 'Lulu', 'Gaston', 'Nina', 'Momo', 'Kiki'],
 };
 
